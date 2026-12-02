@@ -198,6 +198,21 @@ def _load_restart():
     return data[:, 0].tolist(), data[:, 1].tolist()
 
 
+def _rescore_restart(fit, sampled_omegas):
+    """Reuse completed Q-Chem outputs, not the scores in an older omega.lx."""
+    distances = []
+    for omega in sampled_omegas:
+        log_file = f"Logs/td-{omega:03.0f}-sp-.log"
+        if not os.path.isfile(log_file):
+            raise ValueError(
+                f"Cannot rescore omega.lx: {log_file} is missing. Restore the "
+                "archived single-point log or start in a fresh directory."
+            )
+        distance, _ = nemo.tools.susceptibility_check(log_file, fit=fit, tuning=1)
+        distances.append(float(distance))
+    return distances
+
+
 def _starting_geometry(geomlog, omega, sampled_omegas, relax=True):
     """Use the closest completed optimization, as in the standard tuner."""
     if relax and sampled_omegas:
@@ -245,7 +260,8 @@ def main():
     rem, _, extra = nemo.parser.busca_input(geomlog)
     rem += extra + "\n"
     try:
-        omegas, distances = _load_restart()
+        omegas, _ = _load_restart()
+        distances = _rescore_restart(fit, omegas)
     except ValueError as error:
         nemo.parser.fatal_error(str(error))
 

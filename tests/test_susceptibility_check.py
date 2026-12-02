@@ -16,7 +16,10 @@ def test_tuning_returns_mahalanobis_distance_and_selected_root(monkeypatch, tmp_
         np.array([0.05]),
     )
     monkeypatch.setattr(
-        nemo.tools.nemo.parser, "pega_energias", lambda _: parser_result
+        nemo.tools.nemo.parser, "pega_energias",
+        lambda _, return_matching: parser_result + (
+            {"s": {"ptss": parser_result[3]}, "t": {"ptss": parser_result[4]}},
+        ),
     )
     monkeypatch.setattr(nemo.tools, "fetch_nr", lambda _: (3.0, np.sqrt(2.0)))
 
@@ -107,3 +110,33 @@ def test_fit_gives_vacuum_energy_more_uncertainty_than_chi(tmp_path, monkeypatch
     output = capsys.readouterr().out
     assert "χ = 0.043 eV, E_vac = 0.150 eV" in output
     assert "Selected state: S2" in output
+
+
+def test_all_modes_select_same_root_correction_and_distance(tmp_path, monkeypatch, capsys):
+    # The legacy optimizer selects S1 with both corrections on this case.
+    # The standalone rule selects S2 with ptSS alone.
+    alpha_opt = 1.0 / 3.0
+    parsed = (
+        np.array([3.0, 3.1]), np.array([]), None,
+        np.array([0.3, 0.1]) * alpha_opt, np.array([]),
+        0.1, np.array([0.1, 0.1]), np.array([]),
+        {"s": {"ptss": np.array([0.25, 0.6]) * alpha_opt,
+               "assignment_scores": [1, 1]},
+         "t": {"ptss": np.array([]), "assignment_scores": []}},
+    )
+    monkeypatch.setattr(nemo.parser, "pega_energias", lambda *args, **kwargs: parsed)
+    monkeypatch.setattr(nemo.tools, "fetch_nr", lambda _: (3.0, np.sqrt(2.0)))
+    fit = tmp_path / "fit.npy"
+    np.save(fit, {"E_vac": 3.0, "chi": 0.6,
+                  "covariance_matrix": np.eye(2) * 0.01**2})
+
+    for report_mode in (0, 2):
+        nemo.tools.susceptibility_check("calculation.log", fit=fit, tuning=report_mode)
+        output = capsys.readouterr().out
+        assert "Selected state: S2" in output
+        assert "Selected correction: --correction ss" in output
+        assert "χ = 0.043 eV, E_vac = 0.150 eV" in output
+    distance, root = nemo.tools.susceptibility_check("calculation.log", fit=fit, tuning=1)
+    assert capsys.readouterr().out == ""
+    assert root == 2
+    assert np.isclose(distance, 0.1 / np.hypot(0.01, 0.15))

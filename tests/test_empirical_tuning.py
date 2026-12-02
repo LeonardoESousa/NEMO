@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 import nemo.empirical as empirical
 import nemo.tools
@@ -146,3 +147,26 @@ def test_empirical_launcher_enables_optimization_by_default(monkeypatch, tmp_pat
         "batch.sh",
         "fit.npy",
     ]
+
+
+def test_restart_rescores_logs_with_current_selector(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "Logs").mkdir()
+    (tmp_path / "omega.lx").write_text("150 0.10\n170 0.20\n")
+    for omega in (150, 170):
+        (tmp_path / "Logs" / f"td-{omega}-sp-.log").touch()
+    checked = []
+
+    def score(log, fit, tuning):
+        checked.append((log, fit, tuning))
+        return 2.0 + len(checked), 2
+
+    monkeypatch.setattr(nemo.tools, "susceptibility_check", score)
+    omegas, _ = empirical._load_restart()
+    assert empirical._rescore_restart("fit.npy", omegas) == [3.0, 4.0]
+    assert checked == [
+        ("Logs/td-150-sp-.log", "fit.npy", 1),
+        ("Logs/td-170-sp-.log", "fit.npy", 1),
+    ]
+    with pytest.raises(ValueError, match=r"td-190-sp"):
+        empirical._rescore_restart("fit.npy", [190])

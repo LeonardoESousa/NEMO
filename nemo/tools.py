@@ -912,7 +912,6 @@ def susceptibility_check(
     fit=None,
     tuning=0,
     chemical_accuracy=0.043,
-    state_tolerance=5.99,
     *,
     correction=None,
 ):
@@ -922,25 +921,21 @@ def susceptibility_check(
     empirical tuning can optimize the selected excited state. The fit ``.npy``
     dictionary must contain ``E_vac``, ``chi`` and ``covariance_matrix``; the
     covariance ordering is ``(chi, E_vac)``.
-    A regular check with a fit compares both correction modes by default.
-    Its score adds uncertainties of ``chemical_accuracy`` in chi and 0.150 eV in E_vac.
+    All modes use the same state and correction selection. With a fit, both
+    correction modes are compared by default. The score adds uncertainties of
+    ``chemical_accuracy`` in chi and 0.150 eV in E_vac. Tuning modes affect only
+    reporting and the return value.
     """
     C = 0.3243
     if tuning not in (0, 1, 2):
         raise ValueError("tuning must be 0, 1, or 2.")
     if chemical_accuracy < 0.0:
         raise ValueError("chemical_accuracy must be non-negative.")
-    if state_tolerance < 0.0:
-        raise ValueError("state_tolerance must be non-negative.")
     if correction is not None and correction not in nemo.parser.PCM_CORRECTIONS:
         raise ValueError("PCM correction must be 'both' or 'ss'.")
 
     mode = correction or "both"
-    if tuning == 1:
-        options = {"correction": mode} if correction is not None else {}
-        parsed = nemo.parser.pega_energias(file, **options)
-    else:
-        *parsed, matching = nemo.parser.pega_energias(file, return_matching=True)
+    *parsed, matching = nemo.parser.pega_energias(file, return_matching=True)
     (
         s_vac,
         t_vac,
@@ -951,7 +946,7 @@ def susceptibility_check(
         y_s,
         y_t,
     ) = parsed
-    if mode == "ss" and tuning != 1:
+    if mode == "ss":
         ss_s, ss_t = (matching[spin]["ptss"] for spin in ("s", "t"))
 
     eps, nr = fetch_nr(file)
@@ -973,7 +968,7 @@ def susceptibility_check(
     y_t = np.asarray(y_t, dtype=float) / alpha_st
 
     if tuning != 1:
-        if (fit is not None and tuning == 0) or mode == "ss":
+        if fit is not None or mode == "ss":
             print(f"PCM correction for state table: {mode}")
         print(
             f"{'State':<6} {'E_vac(eV)':<12} "
@@ -1024,7 +1019,7 @@ def susceptibility_check(
     except np.linalg.LinAlgError as error:
         raise ValueError("covariance_matrix must be positive definite.") from error
 
-    energy_uncertainty = 0.150 if tuning == 0 else chemical_accuracy
+    energy_uncertainty = 0.150
     effective_cov = cov_matrix + np.diag([chemical_accuracy**2, energy_uncertainty**2])
     sigma_chi = np.sqrt(cov_matrix[0, 0])
     sigma_E = np.sqrt(cov_matrix[1, 1])
@@ -1034,7 +1029,7 @@ def susceptibility_check(
     )
 
     susceptibilities = {mode: chi_s}
-    if tuning == 0 and correction is None:
+    if correction is None:
         susceptibilities["ss"] = matching["s"]["ptss"] / alpha_opt
 
     diagnostics = []
@@ -1069,18 +1064,12 @@ def susceptibility_check(
         row["delta_j2"] = max(
             row["distance"] ** 2 - minimum_distance_squared, 0.0
         )
-    if tuning == 0:
-        errors = np.abs([(row["dE"], row["dchi"]) for row in diagnostics])
-        dominates = (errors[:, None] <= errors).all(axis=2) & (
-            errors[:, None] < errors
-        ).any(axis=2)
-        frontier = ~dominates.any(axis=0)
-        selected = diagnostics[np.flatnonzero(frontier)[0]]
-    else:
-        similar_states = [
-            row for row in diagnostics if row["delta_j2"] <= state_tolerance
-        ]
-        selected = min(similar_states, key=lambda row: row["root"])
+    errors = np.abs([(row["dE"], row["dchi"]) for row in diagnostics])
+    dominates = (errors[:, None] <= errors).all(axis=2) & (
+        errors[:, None] < errors
+    ).any(axis=2)
+    frontier = ~dominates.any(axis=0)
+    selected = diagnostics[np.flatnonzero(frontier)[0]]
 
     if tuning == 1:
         return selected["distance"], selected["root"]
@@ -1089,17 +1078,14 @@ def susceptibility_check(
     print(f"E_vac: {E_vac_fit:.3f} ± {sigma_E:.3f} eV")
     print(f"χ:     {chi_fit:.3f} ± {sigma_chi:.3f} eV")
     print(f"Experimental correlation: {correlation:.3f}")
-    if tuning == 0:
-        print(f"Computational uncertainty: χ = {chemical_accuracy:.3f} eV, "
-              f"E_vac = {energy_uncertainty:.3f} eV")
-    else:
-        print(f"Computational uncertainty: {chemical_accuracy:.3f} eV")
+    print(f"Computational uncertainty: χ = {chemical_accuracy:.3f} eV, "
+          f"E_vac = {energy_uncertainty:.3f} eV")
     print(f"Effective correlation: {effective_correlation:.3f}")
     print("\nExperimental Comparison\n-----------------------")
     print(
         f"{'State':<6} {'E_pred':<10} {'χ_pred':<10} {'Δγ':<10} "
-        f"{'dE':<10} {'dχ':<10} {'M-dist':<10} {'ΔJ²':<10}"
-        + ("Correction  Pareto" if tuning == 0 else "")
+        f"{'dE':<10} {'dχ':<10} {'M-dist':<10} {'ΔJ²':<10} "
+        f"{'Correction':<12} Pareto"
     )
     for i, row in enumerate(diagnostics):
         print(
@@ -1107,26 +1093,16 @@ def susceptibility_check(
             f"{row['chi_pred']:<10.3f} {row['delta_gamma']:<10.3f} "
             f"{row['dE']:<10.3f} {row['dchi']:<10.3f} "
             f"{row['distance']:<10.3f} {row['delta_j2']:<10.3f}"
-            + (f"{row['correction']:<12}{'yes' if frontier[i] else 'no'}" if tuning == 0 else "")
+            f"{row['correction']:<12}{'yes' if frontier[i] else 'no'}"
         )
     print("\nDistance Evaluation\n-------------------")
     print(
         f"Numerical best match: {numerical_best['state']} "
-        + (f"[{numerical_best['correction']}] " if tuning == 0 else "")
-        + f"(Mahalanobis distance = {numerical_best['distance']:.3f})"
+        f"[{numerical_best['correction']}] "
+        f"(Mahalanobis distance = {numerical_best['distance']:.3f})"
     )
-    if tuning == 0:
-        print(f"Selected state: {selected['state']}")
-        print(f"Selected correction: --correction {selected['correction']}")
-    else:
-        similar_names = ", ".join(
-            row["state"] for row in sorted(similar_states, key=lambda row: row["root"])
-        )
-        print(f"States within ΔJ² ≤ {state_tolerance:.2f}: {similar_names}")
-        reason = "" if selected is numerical_best else (
-            " because it is the lowest state within the ambiguity region."
-        )
-        print(f"Selected state: {selected['state']}{reason}")
+    print(f"Selected state: {selected['state']}")
+    print(f"Selected correction: --correction {selected['correction']}")
     confidence_limit = np.sqrt(2.30)
     relation = "within" if selected["distance"] <= confidence_limit else "outside"
     print(
