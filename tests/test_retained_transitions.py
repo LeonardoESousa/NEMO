@@ -90,8 +90,9 @@ def test_gather_columns_match_retained_energies(tmp_path, monkeypatch, module, c
         write_transitions(Path('Geometries') / file, module, spin, count)
     energies = np.arange(1., 6)
     monkeypatch.setitem(analysis.get_energies, calculation,
-                        lambda file: (energies, energies, energies, energies,
-                                      energies, 0., energies, energies))
+                        lambda file, **kw: (energies, energies, energies, energies,
+                                            energies, 0., energies, energies) +
+                        ((np.ones((5, 3)),)*2 if kw.get("return_dipoles") else ()))
     monkeypatch.setitem(analysis.get_phosph_osc, calculation,
                         lambda *args: np.ones((1, 5)))
     for name in ['pega_soc_singlet', 'pega_soc_triplet']:

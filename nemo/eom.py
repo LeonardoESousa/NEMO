@@ -1,3 +1,5 @@
+import re
+
 import numpy as np
 import nemo.parser
 
@@ -8,90 +10,54 @@ E_CHARGE    = nemo.parser.E_CHARGE # C
 ###############################################################
 
 
-def extract_chi(filename):
-    dipole_singlets = []
-    dipole_triplets = []
-    ground_dipole = None
-    molecular_volume = None
+def extract_chi(filename, *, return_dipoles=False):
+    """Estimate χ in eV from permanent dipoles in a single PCM job."""
+    with open(filename, encoding="utf-8") as file:
+        content = file.read()
 
-    # Conversion constants
-    AU_TO_DEBYE = 2.541746
-    DEBYE2_PER_ANG3_TO_EV = 0.20819434
+    number = r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][+-]?\d+)?)"
+    xyz_au = rf"^\s*Dipole moment \(a\.u\.\):[^\n]*?\(X\s+{number},\s*Y\s+{number},\s*Z\s+{number}\)"
+    xyz_debye = rf"Dipole Moment \(Debye\)\s+X\s+{number}\s+Y\s+{number}\s+Z\s+{number}"
+    au_to_debye = 2.541746
 
-    try:
-        with open(filename, 'r') as file:
-            lines = file.readlines()
+    def vector(components):
+        return np.array([float(value.upper().replace("D", "E")) for value in components])
 
-        # Parse state blocks
-        current_section = None
-        for line in lines:
-            lower = line.lower()
-            if "singlet states" in lower:
-                current_section = "singlet"
-                continue
-            elif "triplet states" in lower:
-                current_section = "triplet"
-                continue
+    sections = re.split(r"Solving for EOMEE-CCSD \S+ (singlet|triplet) states\.", content)
+    reference = sections[0].partition("Reference state properties")[2]
+    ground = re.search(xyz_au, reference, re.MULTILINE)
+    if ground is not None:
+        ground_dipole = vector(ground.groups()) * au_to_debye
+    else:
+        ground = re.search(xyz_debye, content)
+        if ground is None:
+            raise ValueError(f"{filename}: missing permanent ground-state dipole components.")
+        ground_dipole = vector(ground.groups())
 
-            if "Dipole moment (a.u.):" in line:
-                parts = line.strip().split()
-                if len(parts) >= 4:
-                    try:
-                        dipole_au = float(parts[3])
-                        dipole_debye = dipole_au * AU_TO_DEBYE
-                        if current_section == "singlet":
-                            dipole_singlets.append(dipole_debye)
-                        elif current_section == "triplet":
-                            dipole_triplets.append(dipole_debye)
-                    except ValueError:
-                        print("Could not convert to float:", parts[3])
+    area = re.search(r"Molecular Surface Area\s*=\s*" + number, content)
+    surface_area = float(area[1].upper().replace("D", "E")) if area else 0.
+    if surface_area <= 0 or not np.isfinite(surface_area):
+        raise ValueError(f"{filename}: missing or invalid PCM cavity surface area.")
 
-        # Extract ground-state dipole in Debye
-        for i in range(len(lines)):
-            if "Dipole Moment (Debye)" in lines[i]:
-                for j in range(i + 1, min(i + 5, len(lines))):
-                    if "Tot" in lines[j]:
-                        try:
-                            ground_dipole = float(lines[j].strip().split()[-1])
-                        except (ValueError, IndexError):
-                            print("Error parsing ground dipole")
-                        break
-                break
-
-        # Extract molecular volume
-        for line in lines:
-            if "Molecular Surface Area" in line:
-                try:
-                    surface_area = float(line.strip().split()[-2])
-                    molecular_volume = (surface_area ** 1.5) / (6 * np.sqrt(np.pi))
-                except:
-                    print("Error extracting or computing volume from surface area.")
-                break
-
-        # Validation
-        if ground_dipole is None or molecular_volume is None:
-            print("Missing ground dipole or volume.")
-            return [], []
-
-        # Compute χ values in eV
-        chi_singlets = [0.5 * ((mu - ground_dipole) ** 2) / molecular_volume * DEBYE2_PER_ANG3_TO_EV
-                        for mu in dipole_singlets]
-        chi_triplets = [0.5 * ((mu - ground_dipole) ** 2) / molecular_volume * DEBYE2_PER_ANG3_TO_EV
-                        for mu in dipole_triplets]
-
-        return chi_singlets, chi_triplets
-
-    except FileNotFoundError:
-        print(f"File not found: {filename}")
-        return [], []
-    except Exception as e:
-        print(f"An error occurred: {e}")
-        return [], []
+    dipoles = {"singlet": [], "triplet": []}
+    for spin, section in zip(sections[1::2], sections[2::2]):
+        dipoles[spin].extend(vector(components) * au_to_debye
+                             for components in re.findall(xyz_au, section, re.MULTILINE))
+    changes = tuple(np.asarray(dipoles[spin]).reshape(-1, 3) - ground_dipole
+                    for spin in ("singlet", "triplet"))
+    radius_m = np.sqrt(surface_area / (4 * np.pi)) * 1e-10
+    # The conductor-limit dipole energy sets the coefficient of NEMO's α.
+    debye_to_coulomb_meters = 3.33564e-30
+    prefactor = debye_to_coulomb_meters**2 / (
+        8 * np.pi * nemo.parser.EPSILON_0 * radius_m**3 * E_CHARGE
+    )
+    chi = tuple((prefactor * np.sum(change**2, axis=1)).tolist() for change in changes)
+    return chi + changes if return_dipoles else chi
 
 
 
 ##GETS ENERGIES AND OSCS FOR Sn AND Tn STATES##################################
-def pega_energias(file):
+def pega_energias(file, *, return_dipoles=False):
     with open(file, "r", encoding="utf-8") as log_file:
         fetch_osc = False
         energies, spins, oscs, double = [], [], [], []
@@ -119,31 +85,32 @@ def pega_energias(file):
             [energies[i] for i in range(len(energies)) if spins[i] == "Singlet"]
         )
         #double_s = np.array([double[i] for i in range(len(double)) if spins[i] == "Singlet"])
-        ss_s, ss_t = extract_chi(file)
-        ss_s = np.array(ss_s)
-        ss_t = np.array(ss_t)
+        chi_s, chi_t, dmu_s, dmu_t = extract_chi(file, return_dipoles=True)
         oscs = np.array(
             [oscs[i] for i in range(len(energies)) if spins[i] == "Singlet"]
         )
         triplets = np.array(
             [energies[i] for i in range(len(energies)) if spins[i] == "Triplet"]
         )
+        if len(chi_s) != len(singlets) or len(chi_t) != len(triplets):
+            raise ValueError(f"{file}: missing EOM-CCSD permanent dipoles for one or more roots.")
         #double_t = np.array([double[i] for i in range(len(double)) if spins[i] == "Triplet"])
 
         oscs = np.array([x for _, x in zip(singlets, oscs)])
 
         y_s = np.zeros(len(singlets))
         y_t = np.zeros(len(triplets))
-        return (
+        result = (
             singlets,
             triplets,
             oscs,
-            ss_s,
-            ss_t,
+            np.asarray(chi_s),
+            np.asarray(chi_t),
             (sol_int - total_free) * 27.2114,
             y_s,
             y_t,
         )
+        return result + (dmu_s, dmu_t) if return_dipoles else result
     
 #########################################################################################
 

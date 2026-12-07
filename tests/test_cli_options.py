@@ -101,3 +101,11 @@ def test_menu_applies_one_correction_to_all_states(monkeypatch, operation, callb
 
     assert [call.args[0] for call in run.call_args_list] == ["S1", "T1"]
     assert [call.kwargs["correction"] for call in run.call_args_list] == ["ss", "ss"]
+
+
+def test_cli_exposes_explicit_legacy_solvent_option(monkeypatch):
+    _set_argv(monkeypatch, "--legacy-reorganization", "--correction", "ss")
+    menu = MagicMock()
+    monkeypatch.setattr(nemo_main, "interface", menu)
+    nemo_main.main()
+    menu.assert_called_once_with("ss", True)

@@ -4,6 +4,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+from scipy.integrate import trapezoid
 
 import nemo
 from nemo.nemo import Molecule
@@ -140,9 +141,42 @@ def test_s1_emission_default(generated_ensembles):
     assert_valid_dataframe(fluor, "s1.emission(solvent)")
 
 
+def test_emission_wavelength_conserves_area_and_metadata():
+    # A flat per-eV photon density must be four times higher at hc/4 than
+    # at hc/2 on the wavelength axis. A normalized peak would hide area loss.
+    e = np.linspace(2.0, 4.0, 10001)
+    energy = pd.DataFrame({"Energy": e, "Diffrate": np.ones_like(e),
+                           "Error": np.full_like(e, 0.075)})
+    energy.rate, energy.error, energy.tdm = 12.0, 0.1, 0.2
+    converted = nemo.analysis.Ensemble.__new__(nemo.analysis.Ensemble).emi2wavelength(energy)
+    assert converted is energy
+    assert (converted.rate, converted.error, converted.tdm) == (12.0, 0.1, 0.2)
+    wavelength = converted["Energy"].to_numpy()
+    np.testing.assert_allclose(wavelength, 1239.84193 / e)
+    expected = 1239.84193 / wavelength**2
+    np.testing.assert_allclose(converted.Diffrate, expected)
+    np.testing.assert_allclose(converted.Error, 0.075 * expected)
+    np.testing.assert_allclose(trapezoid(converted.Diffrate[::-1], wavelength[::-1]),
+                               2.0, rtol=1e-8)
+
+
 def test_s1_emission_wavelength(generated_ensembles):
-    fluor = generated_ensembles["molecule"].emission("S1", SOLVENT, wavelength=True)
-    assert_valid_dataframe(fluor, "s1.emission(solvent, wavelength=True)")
+    molecule = generated_ensembles["molecule"]
+    result_e, e, bd_e = molecule.complete_emi("S1", SOLVENT)
+    result_nm, nm, bd_nm = molecule.complete_emi("S1", SOLVENT, wavelength=True)
+    pd.testing.assert_frame_equal(result_e, result_nm)
+    pd.testing.assert_frame_equal(bd_e, bd_nm)
+    np.testing.assert_allclose(nm.Energy, 1239.84193 / e.Energy)
+    np.testing.assert_allclose(nm.Diffrate, e.Diffrate * e.Energy**2 / 1239.84193)
+    np.testing.assert_allclose(nm.Error, e.Error * e.Energy**2 / 1239.84193)
+    assert nm.rate == e.rate
+    pd.testing.assert_frame_equal(molecule.emission("S1", SOLVENT, wavelength=True), nm)
+    pd.testing.assert_frame_equal(molecule.emi2wavelength("S1", e), nm)
+    ens = molecule.ensemble("S1")
+    e_yield = ens.emission(SOLVENT, corrected=True)
+    nm_yield = ens.emission(SOLVENT, wavelength=True, corrected=True)
+    np.testing.assert_allclose(nm_yield.Diffrate,
+                               e_yield.Diffrate * e_yield.Energy**2 / 1239.84193)
 
 
 def test_t1_rates(generated_ensembles):

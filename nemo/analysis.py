@@ -126,9 +126,12 @@ def get_osc_phosph(files, singlets, triplets, n_state, phosph_osc):
 
 
 ##GETS ALL RELEVANT INFORMATION FROM LOG FILES###########################################
-def analysis(files, n_state, get_energies):
+def analysis(files, n_state, get_energies, dipole_rows=None):
     numbers = []
     for idx, file in enumerate(files, start=1):
+        parsed = get_energies("Geometries/" + file)
+        if dipole_rows is not None:
+            dipole_rows.append(tuple(v[:n_state] for v in parsed[8:10]))
         (
             singlets,
             triplets,
@@ -138,7 +141,7 @@ def analysis(files, n_state, get_energies):
             ground_pol,
             y_s,
             y_t,
-        ) = get_energies("Geometries/" + file)
+        ) = parsed[:8]
         singlets = np.array([singlets[:n_state]])
         triplets = np.array([triplets[:n_state]])
         oscs = np.array([oscs[:n_state]])
@@ -258,8 +261,11 @@ def _build_gather_dataframe(initial, files, total_states, calculation_type, eps_
     alphaopt1 = nemo.tools.get_alpha(nr_i**2)
     alphast1 = nemo.tools.get_alpha(eps_i)
     parse_energies = get_energies[calculation_type]
-    if calculation_type == "tddft" and correction != "both":
-        parse_energies = partial(parse_energies, correction=correction)
+    dipole_rows = []
+    if calculation_type == "tddft":
+        parse_energies = partial(parse_energies, correction=correction, return_dipoles=True)
+    else:
+        parse_energies = partial(parse_energies, return_dipoles=True)
     (
         numbers,
         singlets,
@@ -270,10 +276,11 @@ def _build_gather_dataframe(initial, files, total_states, calculation_type, eps_
         ground_pol,
         y_s,
         y_t,
-    ) = analysis(files, total_states, parse_energies)
+    ) = analysis(files, total_states, parse_energies, dipole_rows)
 
-    ss_s = ss_s / alphaopt1
-    ss_t = ss_t / alphaopt1
+    if calculation_type == "tddft":
+        ss_s = ss_s / alphaopt1
+        ss_t = ss_t / alphaopt1
     gamma_s0 = ground_pol / alphast1
     gamma_s = y_s / alphast1
     gamma_t = y_t / alphast1
@@ -365,6 +372,15 @@ def _build_gather_dataframe(initial, files, total_states, calculation_type, eps_
         except IndexError:
             pass
 
+    columns = {}
+    for nspin, spin in enumerate("st"):
+        values = np.stack([row[nspin] for row in dipole_rows])
+        for i in range(values.shape[1]):
+            for k, axis in enumerate("xyz"):
+                key = f"dmu_{spin}{i+1}_{axis}"
+                columns[key] = values[:, i, k]
+                formats[key] = "{:.8e}"
+    data = pd.concat([data, pd.DataFrame(columns, index=data.index)], axis=1)
     return data, formats
 
 
@@ -620,13 +636,56 @@ def breakdown_emi(chi_s, chi_t, delta_emi, l_total, individual, labels):
     return breakdown
 
 
-def lambda_solvent(chi_f, alphaopt, alphast):
-    lambda_b = chi_f * (alphast - alphaopt)
-    return lambda_b
+def lambda_solvent(chi_relative, alphaopt, alphast):
+    """Outer-sphere reorganization in eV (Eq. 5); never a signed energy gap."""
+    difference = alphast - alphaopt
+    if not np.isfinite(difference) or difference < -1e-14:
+        raise ValueError("The solvent model requires finite static epsilon >= n**2.")
+    chi_relative = np.asarray(chi_relative)
+    if np.any(~np.isfinite(chi_relative)) or np.any(chi_relative < 0):
+        raise ValueError("Reorganization requires finite nonnegative susceptibility (eV).")
+    return chi_relative * (difference if difference > 1e-14 else 0.)
+
+
+def _dipole_changes(data, spin, nstates):
+    """(geometry, vacuum spin rank, xyz); legacy/missing directions stay NaN."""
+    cols = [f"dmu_{spin}{i+1}_{axis}" for i in range(nstates) for axis in "xyz"]
+    return data.reindex(columns=cols).to_numpy(dtype=float).reshape(len(data), nstates, 3)
+
+
+def pair_reorganization(chi_i, chi_f, mu_i, mu_f, alphaopt, alphast):
+    """Eqs. 3, 5 for one or more endpoints, with numpy broadcasting.
+
+    mu_i/f are *permanent difference* dipoles relative to S0. Only their
+    directions enter. A common rotation or reversal leaves the result invariant.
+    """
+    ci, cf = np.broadcast_arrays(np.asarray(chi_i, float), np.asarray(chi_f, float))
+    # Also validates susceptibility and the physical domain before shortcuts.
+    isolated = lambda_solvent(ci + cf, alphaopt, alphast)
+    if np.any(ci < 0) or np.any(cf < 0):
+        raise ValueError("Reorganization requires nonnegative susceptibility (eV).")
+    both = (ci > 0) & (cf > 0)
+    if not np.any(both) or alphast - alphaopt <= 1e-14:
+        return isolated
+    u, v = (np.broadcast_to(np.asarray(x, float), ci.shape + (3,))[both]
+            for x in (mu_i, mu_f))
+    nu, nv = np.linalg.norm(u, axis=-1), np.linalg.norm(v, axis=-1)
+    if not (np.all(np.isfinite(nu) & (nu > 0)) and np.all(np.isfinite(nv) & (nv > 0))):
+        raise ValueError("Missing or undefined permanent dipole-change direction for a "
+                         "nonzero excited-state susceptibility. Regenerate the LX with "
+                         "option 7 from two-step Q-Chem logs containing permanent dipoles "
+                         "(STS_MOM true), or explicitly request legacy_reorganization=True "
+                         "to reproduce the old final-state-only model.")
+    # Squared distance avoids a spurious negative at near-perfect cancellation.
+    diff = np.sqrt(ci[both])[:, None]*u/nu[:, None] - np.sqrt(cf[both])[:, None]*v/nv[:, None]
+    result = np.array(isolated, copy=True)
+    result[both] = (alphast - alphaopt) * np.einsum("ij,ij->i", diff, diff)
+    return result
+
 
 ###CALCULATES ISC AND EMISSION RATES & SPECTRA#########################################
 def rates(initial, dielec, data=None, ensemble_average=False, detailed=False, *,
-          correction="both"):
+          correction="both", legacy_reorganization=False, radiative_only=False):
     if data is None:
         data = gather_data(initial, save=True, correction=correction)
         kbt = nemo.tools.detect_sigma()
@@ -649,66 +708,54 @@ def rates(initial, dielec, data=None, ensemble_average=False, detailed=False, *,
     gamma_s = fetch(data, ["^gamma_s(?!0)"])
     gamma_t = fetch(data, ["^gamma_t"])
 
-    #ground state susceptibility
-    gamma_s0 = data['gamma_s0'].to_numpy()
-    #fix dimension of gamma_s0
-    gamma_s0 = gamma_s0[:, np.newaxis]
-
-
     n_state = int(initial[1:]) - 1
     initial = initial.lower()
+    spin = initial[0]
+    other = "t" if spin == "s" else "s"
+    if spin == "s":
+        ei, ci, gi = singlets, chi_s, gamma_s
+        ef, cf, gf = triplets, chi_t, gamma_t
+    else:
+        ei, ci, gi = triplets, chi_t, gamma_t
+        ef, cf, gf = singlets, chi_s, gamma_s
+
+    # Use the nominal source root, as in the oscillator strengths stored for ESA.
+    chi_i = ci[:, n_state]
+    initial_state = ei[:, n_state] - (chi_i + gi[:, n_state]) * alphast2
 
     # Emission Calculations
-
-    energies = fetch(data, [f"^e_{initial[0]}"])
-    
-    
     constante = (
         (refractive_index**2)
         * (E_CHARGE**2)
         / (2 * np.pi * HBAR_EV * MASS_E * (LIGHT_SPEED**3) * EPSILON_0)
     )
-    if "t" in initial:
+    if spin == "t":
         constante *= 1 / 3
-        initial_state = energies - (chi_t + gamma_t) * alphast2
-        delta_emi_unsorted =  energies - (gamma_t - gamma_s0 + chi_t) * alphast2 - chi_t * (alphast2 - alphaopt2) 
-        #reorganization energy
-        lambda_be = lambda_solvent(chi_t, alphaopt2, alphast2)
-    elif "s" in initial:    
-        initial_state = energies - (chi_s + gamma_s) * alphast2
-        delta_emi_unsorted =  energies - (gamma_s - gamma_s0 + chi_s) * alphast2 - chi_s * (alphast2 - alphaopt2) 
-        #reorganization energy
-        lambda_be = lambda_solvent(chi_s, alphaopt2, alphast2)
-    # Emission follows the starting-state rank, rather than the photon-energy rank.
-    emission_order = np.argsort(initial_state, axis=1, kind="stable")
-    oscs = fetch(data, [rf"^osce_{initial[0]}\d+$"])
-    # Keep vacuum transition dipoles fixed at the corrected photon energies.
-    oscs = oscs * delta_emi_unsorted / energies
-    delta_emi, oscs, lambda_be = [
-        np.take_along_axis(values, emission_order, axis=1)
-        for values in (delta_emi_unsorted, oscs, lambda_be)
-    ]
-    delta_emi, oscs, lambda_be = select_columns(n_state, delta_emi, oscs, lambda_be)
-    
-    espectro = constante * (delta_emi ** 2) * oscs
-    l_total = total_reorganization_energy(lambda_be, kbt, delta_emi, espectro)
-    tdm = nemo.tools.calc_tdm(oscs, delta_emi, espectro)
+    lambda_be = lambda_solvent(chi_i, alphaopt2, alphast2)
+    delta_emi = initial_state + data["gamma_s0"].to_numpy() * alphast2 - lambda_be
+    oscs = fetch(data, [rf"^osce_{spin}\d+$"])[:, n_state]
+    # Keep reference transition dipoles fixed at the corrected photon energies.
+    oscs = oscs * delta_emi / ei[:, n_state]
+
+    radiative_width = constante * delta_emi**2 * oscs
+    radiative_rate = radiative_width / HBAR_EV
+    l_total = total_reorganization_energy(lambda_be, kbt, delta_emi, radiative_width)
+    tdm = nemo.tools.calc_tdm(oscs, delta_emi, radiative_width)
     x_axis = x_values(delta_emi, l_total)
-    y_axis = espectro[:, np.newaxis] * nemo.tools.gauss(
+    y_axis = radiative_rate[:, np.newaxis] * nemo.tools.gauss(
         x_axis, delta_emi[:, np.newaxis], l_total[:, np.newaxis]
     )
     number_geoms = y_axis.shape[0]
     mean_y, error = rate_and_uncertainty(y_axis)
-    emi_rate = np.mean(espectro, axis=0) / HBAR_EV
-    with np.errstate(invalid='ignore', divide='ignore'):
-        emi_error = np.sqrt(np.sum((espectro /HBAR_EV - emi_rate) ** 2, axis=0) / (number_geoms * (number_geoms - 1)))
-    emi_error = np.nan_to_num(emi_error, nan=0.0)
-    gap_emi = means(delta_emi, espectro, ensemble_average)
-    mean_emi_coupling = 1000 * means(np.sqrt(espectro / (2 * np.pi)), espectro, ensemble_average)
-    mean_sigma_emi = means(l_total, espectro, ensemble_average)
+    emi_rate, emi_error = rate_and_uncertainty(radiative_rate)
+    gap_emi = means(delta_emi, radiative_width, ensemble_average)
+    mean_emi_coupling = 1000 * means(
+        np.sqrt(radiative_width / (2 * np.pi)), radiative_width, ensemble_average
+    )
+    mean_sigma_emi = means(l_total, radiative_width, ensemble_average)
     mean_part_emi = ((100 if ensemble_average else
-                      100*np.sum(espectro)**2/(number_geoms*np.sum(espectro**2)))
-                     if np.any(espectro) else 0)
+                      100*np.sum(radiative_rate)**2/(number_geoms*np.sum(radiative_rate**2)))
+                     if np.any(radiative_rate) else 0)
     emi = np.hstack(
         (x_axis[:, np.newaxis], mean_y[:, np.newaxis], error[:, np.newaxis])
     )
@@ -717,67 +764,53 @@ def rates(initial, dielec, data=None, ensemble_average=False, detailed=False, *,
     emi.rate = emi_rate
     emi.error = emi_error
 
+    if radiative_only:
+        return emi
+
     # Checks number of logs
     if data is None:
         check_number_geoms(data)
     # Intersystem Crossing Rates
 
-    if "s" in initial:
-        initial_state = singlets - (chi_s + gamma_s) * alphast2  
-        final_state = triplets - gamma_t * alphast2  - chi_t * alphaopt2 
-        socs_complete = fetch(data, [r"^soc_s\d+_t\d+$"])
-        initial_state, final_state, chi_s, chi_t, gamma_s, gamma_t, socs_complete = reorder(
-            initial_state, final_state, chi_s, chi_t, gamma_s, gamma_t, socs_complete
-        )
-        initial_state = initial_state[:, n_state]
-        socs_complete = socs_complete[:, n_state, :]
-        delta = final_state - initial_state[:, np.newaxis]
-        lambda_b = lambda_solvent(chi_t, alphaopt2, alphast2) 
-        final = [f"T{i+1}" for i in range(final_state.shape[1])]
-        ##FOR WHEN IC IS AVAILABLE
-        # socs_complete = np.hstack((socs_complete,0.0001*np.ones((Singlets.shape[0],Singlets.shape[1]-1))))
-        # delta_ss = Singlets + np.repeat((alphast2/alphaopt1)*Ss_s[:,n_state][:,np.newaxis] - Singlets[:,n_state][:,np.newaxis],Singlets.shape[1],axis=1) - (alphaopt2/alphaopt1)*Ss_s    #Sm (final) - Sn (initial) + lambda_b
-        # indices  = [i for i in range(Singlets.shape[1]) if i != n_state] #Removed Sn to Sn transfers
-        # delta    = np.hstack((delta,delta_ss[:,indices]))
-        # lambda_bt= (alphast2/alphaopt1 - alphaopt2/alphaopt1)*Ss_s
-        # lambda_b = np.hstack((lambda_b,lambda_bt[:,indices]))
-    elif "t" in initial:
-        # Tn to Sm ISC
-        initial_state = triplets - (chi_t + gamma_t) * alphast2 
-        final_state = singlets - gamma_s * alphast2 - chi_s * alphaopt2
-        socs_complete = fetch(data, [r"^soc_t\d+_s[1-9]\d*$"])
-        initial_state, final_state, chi_t, chi_s, gamma_t, gamma_s, socs_complete = reorder(
-            initial_state, final_state, chi_t, chi_s, gamma_t, gamma_s, socs_complete
-        )
-        initial_state = initial_state[:, n_state]
-        socs_complete = socs_complete[:, n_state, :]
-        delta = final_state - initial_state[:, np.newaxis]
-        lambda_b = lambda_solvent(chi_s, alphaopt2, alphast2)
-        final = ["S0"] + [f"S{i+1}" for i in range(final_state.shape[1])]
-        # Tn to S0 ISC
-        socs_s0 = fetch(data, [r"^soc_t\d+_s0$"])
-        socs_s0 = np.take_along_axis(socs_s0, emission_order, axis=1)[:, n_state]
-        socs_complete = np.hstack((socs_s0[:, np.newaxis], socs_complete))
-        delta = np.hstack((delta_emi[:, np.newaxis], delta))
-        lambda_b = np.hstack((lambda_be[:, np.newaxis], lambda_b))
-        # Tn to Tm ISC
-        # delta_tt = Triplets + np.repeat((alphast2/alphaopt1)*Ss_t[:,n_state][:,np.newaxis] - Triplets[:,n_state][:,np.newaxis],Triplets.shape[1],axis=1) - (alphaopt2/alphaopt1)*Ss_t    #Tm (final) - Tn (initial) + lambda_b
-        # Removing Tn to Tn transfers
-        # indices  = [i for i in range(Triplets.shape[1]) if i != n_state]
-        # delta    = np.hstack((delta,delta_tt[:,indices]))
-        # lambda_bt= (alphast2/alphaopt1 - alphaopt2/alphaopt1)*Ss_t
-        # lambda_b = np.hstack((lambda_b,lambda_bt[:,indices]))
-        # final.extend([i.upper()[4:] for i in data.columns.values if 'soc_t' in i])
+    # Evaluate and rank the targets in the nominal source's frozen solvent field.
+    socs = fetch(data, [rf"^soc_{spin}\d+_{other}[1-9]\d*$"])
+    couplings = socs.reshape(number_geoms, ci.shape[1], cf.shape[1])[:, n_state, :]
+    if legacy_reorganization:
+        lambda_b = lambda_solvent(cf, alphaopt2, alphast2)
+    else:
+        ui = _dipole_changes(data, spin, ci.shape[1])[:, n_state, :]
+        uf = _dipole_changes(data, other, cf.shape[1])
+        lambda_b = pair_reorganization(chi_i[:, None], cf,
+                                       ui[:, None, :], uf, alphaopt2, alphast2)
+    ef_neq = ef - (gf + cf) * alphast2 + lambda_b
+    target_order = np.argsort(ef_neq, axis=1, kind="stable")
+    delta, socs_complete, lambda_b = [
+        np.take_along_axis(x, target_order, axis=1) for x in
+        (ef_neq - initial_state[:, None], couplings, lambda_b)
+    ]
+    cf = np.take_along_axis(cf, target_order, axis=1)
+    chi_s, chi_t = (ci, cf) if spin == "s" else (cf, ci)
+    final = [f"{other.upper()}{j+1}" for j in range(ef.shape[1])]
+    if spin == "t":
+        # Ground-state reorganization equals chi_i*(alpha_st-alpha_opt).
+        # ISC uses signed E_f(neq)-E_i(eq), opposite the emitted photon energy.
+        socs_s0 = fetch(data, [r"^soc_t\d+_s0$"])[:, n_state]
+        socs_complete = np.column_stack((socs_s0, socs_complete))
+        ground_gap = delta_emi if legacy_reorganization else -delta_emi
+        delta = np.column_stack((ground_gap, delta))
+        lambda_b = np.column_stack((lambda_be, lambda_b))
+        final = ["S0"] + final
 
     sigma = total_reorganization_energy(lambda_b, kbt, delta, socs_complete**2, fallback=kbt)
     y_axis = (
         (2 * np.pi / HBAR_EV) * (socs_complete**2) * nemo.tools.gauss(delta, 0, sigma)
     )
+    if spin == "t":
+        y_axis /= 3  # Average the spin-summed rate over the three initial sublevels.
     tau_D = (refractive_index**2 / eps)*1e-12
     g_ad = 0#np.nan_to_num((2 * np.pi * (socs_complete**2) * tau_D)/ (HBAR_EV * lambda_b))
     y_axis =  y_axis / (1 + g_ad)
-    # hstack y and espectro
-    individual = np.hstack((espectro[:, np.newaxis], y_axis))
+    individual = np.column_stack((radiative_rate, y_axis))
     number_geoms = y_axis.shape[0]
     rate, error = rate_and_uncertainty(y_axis)
     total = emi_rate + np.sum(rate)
@@ -902,7 +935,7 @@ def another_dimension(nstates, *args):
 
 ###COMPUTES ABSORPTION SPECTRA###########################################################
 def absorption(initial, dielec, data=None, save=False, detailed=False, nstates=-1, *,
-               correction="both"):
+               correction="both", legacy_reorganization=False):
     if data is None:
         data = gather_data(initial, save=True, correction=correction)
         kbt = nemo.tools.detect_sigma()
@@ -951,7 +984,11 @@ def absorption(initial, dielec, data=None, save=False, detailed=False, nstates=-
         chi_i = fetch(data, [rf"\bchi_{initial}\b"])
         gamma_i = fetch(data, [rf"\bgamma_{initial}\b"])
         initial_state = base - (gamma_i + chi_i) * alphast2 
-        final_state = engs - gammas * alphast2 - chis * alphaopt2
+        if not legacy_reorganization:
+            moments = _dipole_changes(data, spin, chis.shape[1] + num)
+            lambda_b = pair_reorganization(chi_i, chis, moments[:, num-1:num],
+                                           moments[:, num:], alphaopt2, alphast2)
+        final_state = engs - (gammas + chis) * alphast2 + lambda_b
         deltae_lambda = final_state - initial_state
 
     # Keep vacuum transition dipoles fixed at the corrected transition energies.
@@ -959,8 +996,8 @@ def absorption(initial, dielec, data=None, save=False, detailed=False, nstates=-
     oscs = oscs * deltae_lambda / vacuum_gap
 
     # Sorting states by energy
-    deltae_lambda, oscs, lambda_b = sorting_parameters(
-        deltae_lambda, oscs, lambda_b
+    deltae_lambda, oscs, lambda_b, chis = sorting_parameters(
+        deltae_lambda, oscs, lambda_b, chis
     )
     l_total = total_reorganization_energy(lambda_b, kbt, deltae_lambda, oscs)
     x_axis = x_values(deltae_lambda, l_total)
@@ -1003,7 +1040,8 @@ def absorption(initial, dielec, data=None, save=False, detailed=False, nstates=-
 
 
 class Ensemble(object):
-    def __init__(self, file, name=''):
+    def __init__(self, file, name='', *, legacy_reorganization=False):
+        self.legacy_reorganization = legacy_reorganization
         data = pd.read_csv(file)
         initial = data['ensemble'][0]
         self.data = data
@@ -1016,26 +1054,29 @@ class Ensemble(object):
             dielec,
             self.data,
             ensemble_average=ensemble_average,
-            detailed=False
+            detailed=False, legacy_reorganization=self.legacy_reorganization
         )
         return results
 
     def emission(self, dielec, wavelength=False, corrected=False):
-        _, emi, breakdown = rates(self.initial, dielec, self.data, ensemble_average=False, detailed=True)
-        if corrected:
-            #get column that contains "->"
-            kr = breakdown.loc[:, breakdown.columns.str.contains("->")].iloc[:, 0].to_numpy()
-            #get all columns that contain "~>" and sum them
-            knr = breakdown.loc[:, breakdown.columns.str.contains("~>")].sum(axis=1).to_numpy()
-            phi = kr / (kr + knr)
-            engs = breakdown["eng"].to_numpy()
-            sigmas = breakdown["sigma"].to_numpy()
-            x_axis = x_values(engs, sigmas)
-            spec = phi[:, np.newaxis] * nemo.tools.gauss(x_axis, engs[:,np.newaxis], sigmas[:,np.newaxis])
-            mean_y, error = rate_and_uncertainty(spec)
-            error /= mean_y.max()
-            mean_y /= mean_y.max()
-            emi = pd.DataFrame(np.hstack((x_axis[:, np.newaxis], mean_y[:, np.newaxis], error[:, np.newaxis])), columns=["Energy", "Diffrate", "Error"])
+        if not corrected:
+            # S_n/T_n -> S0 does not require the direction of either dipole.
+            emi = rates(self.initial, dielec, self.data, radiative_only=True)
+            return self.emi2wavelength(emi) if wavelength else emi
+        _, emi, breakdown = rates(self.initial, dielec, self.data, ensemble_average=False, detailed=True, legacy_reorganization=self.legacy_reorganization)
+        #get column that contains "->"
+        kr = breakdown.loc[:, breakdown.columns.str.contains("->")].iloc[:, 0].to_numpy()
+        #get all columns that contain "~>" and sum them
+        knr = breakdown.loc[:, breakdown.columns.str.contains("~>")].sum(axis=1).to_numpy()
+        phi = kr / (kr + knr)
+        engs = breakdown["eng"].to_numpy()
+        sigmas = breakdown["sigma"].to_numpy()
+        x_axis = x_values(engs, sigmas)
+        spec = phi[:, np.newaxis] * nemo.tools.gauss(x_axis, engs[:,np.newaxis], sigmas[:,np.newaxis])
+        mean_y, error = rate_and_uncertainty(spec)
+        error /= mean_y.max()
+        mean_y /= mean_y.max()
+        emi = pd.DataFrame(np.hstack((x_axis[:, np.newaxis], mean_y[:, np.newaxis], error[:, np.newaxis])), columns=["Energy", "Diffrate", "Error"])
 
 
         if wavelength:
@@ -1043,14 +1084,14 @@ class Ensemble(object):
         return emi
 
     def complete_emi(self, dielec, ensemble_average=False, wavelength=False):
-        results, emi, breakdown = rates(self.initial, dielec, self.data, ensemble_average=ensemble_average, detailed=True)
+        results, emi, breakdown = rates(self.initial, dielec, self.data, ensemble_average=ensemble_average, detailed=True, legacy_reorganization=self.legacy_reorganization)
         if wavelength:
             emi = self.emi2wavelength(emi)
         breakdown.insert(0, 'Geometry', self.data['geometry'].astype(int))
         return results, emi, breakdown
 
     def complete_abs(self, dielec, nstates=-1, wavelength=False, extinction=False):
-        abs_spec, breakdown = absorption(self.initial, dielec, self.data, nstates=nstates, save=False, detailed=True)
+        abs_spec, breakdown = absorption(self.initial, dielec, self.data, nstates=nstates, save=False, detailed=True, legacy_reorganization=self.legacy_reorganization)
         if wavelength:
             abs_spec = self.abs2wavelength(abs_spec)
         if extinction:
@@ -1059,7 +1100,7 @@ class Ensemble(object):
         return abs_spec, breakdown
 
     def absorption(self, dielec, nstates=-1, wavelength=False, extinction=False):
-        abs_spec = absorption(self.initial, dielec, data=self.data, nstates=nstates, save=False, detailed=False)
+        abs_spec = absorption(self.initial, dielec, data=self.data, nstates=nstates, save=False, detailed=False, legacy_reorganization=self.legacy_reorganization)
         if wavelength:
             abs_spec = self.abs2wavelength(abs_spec)
         if extinction:
@@ -1068,24 +1109,32 @@ class Ensemble(object):
 
     def breakdown(self, dielec):
         if self.initial == 'S0':
-            _, breakdown = absorption(self.initial, dielec, data=self.data, save=False, detailed=True)
+            _, breakdown = absorption(self.initial, dielec, data=self.data, save=False, detailed=True, legacy_reorganization=self.legacy_reorganization)
         else:
-            _, _, breakdown = rates(self.initial, dielec, self.data, ensemble_average=False, detailed=True)
+            _, _, breakdown = rates(self.initial, dielec, self.data, ensemble_average=False, detailed=True, legacy_reorganization=self.legacy_reorganization)
         breakdown.insert(0, 'Geometry', self.data['geometry'].astype(int))
         return breakdown
 
     def save(self, dielec, mode):
         if mode == 'emi':
-            results, emi = rates(self.initial, dielec, self.data, ensemble_average=False, detailed=False)
+            results, emi = rates(self.initial, dielec, self.data, ensemble_average=False, detailed=False, legacy_reorganization=self.legacy_reorganization)
             export_results(results, emi, dielec)
         elif mode == 'abs':
-            _ = absorption(self.initial, dielec, data=self.data, save=True, detailed=False)
+            _ = absorption(self.initial, dielec, data=self.data, save=True, detailed=False, legacy_reorganization=self.legacy_reorganization)
 
     def emi2wavelength(self, emi):
-        emi_energy = emi['Energy'].to_numpy()
-        emi['Energy'] = 1239.84193 / emi_energy
-        emi['Diffrate'] = emi['Diffrate'] * (1239.84193 / (emi_energy ** 2))
-        emi['Error'] = emi['Error'] * (1239.84193 / (emi_energy ** 2))
+        """Convert emission density per eV to density per nm, in place.
+
+        Keep the historical column names and row order. An increasing energy
+        grid therefore becomes a decreasing wavelength grid.
+        """
+        hc_ev_nm = 1239.84193
+        energy_ev = emi['Energy'].to_numpy()
+        # I_lambda d(lambda) = I_E |dE|; |dE/d(lambda)| = E**2 / (hc).
+        jacobian = energy_ev**2 / hc_ev_nm
+        emi['Energy'] = hc_ev_nm / energy_ev
+        emi['Diffrate'] = emi['Diffrate'] * jacobian
+        emi['Error'] = emi['Error'] * jacobian
         return emi
     
     def abs2wavelength(self, abs_spec):

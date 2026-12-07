@@ -697,6 +697,30 @@ def _singlet_anchors(vacuum, pcm):
             and any(vacuum['comp_singlets'][i].values()) and any(pcm['comp_singlets'][j].values())]
 
 
+def _vacuum_dipole_changes(block, data, spin):
+    """Vacuum permanent mu(root)-mu(S0), in Debye and in vacuum root order.
+
+    Q-Chem indexes these electron-position tables by the *global* root
+    (not the singlet/triplet rank). At one geometry the nuclear term cancels.
+    A missing row is unknown, not a zero vector.
+    """
+    number = r'([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?)'
+    moments = {}
+    for label in ('Ground State', spin + ' Excited State'):
+        _, header, table = block.rpartition('Electron Dipole Moments of ' + label)
+        if not header:
+            continue
+        sections = re.split(r'^[ \t]*-{5,}[ \t]*$', table, maxsplit=3, flags=re.MULTILINE)
+        if len(sections) == 4:
+            rows = re.findall(r'^[ \t]*(\d+)[ \t]+' + r'[ \t]+'.join([number]*3)
+                              + r'[ \t]*$', sections[2], re.MULTILINE)
+            moments.update({int(root): (x, y, z) for root, x, y, z in rows})
+    roots = [root for root, mult in zip(data['indices'], data['spins']) if mult == spin]
+    ground = np.asarray(moments.get(0, [np.nan]*3), dtype=float)
+    excited = np.asarray([moments.get(r, [np.nan]*3) for r in roots], dtype=float)
+    return -2.541746 * (excited.reshape(-1, 3) - ground)
+
+
 def _triplet_dipole_changes(block, data, pcm=False):
     """Read unrelaxed triplet minus ground-state permanent dipoles in Debye."""
     number = r'([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?)'
@@ -715,18 +739,7 @@ def _triplet_dipole_changes(block, data, pcm=False):
         ground = np.array(ground[-1] if ground else [np.nan]*3, dtype=float)
         scale = 1.
     else:
-        moments = {}
-        for label in ('Ground State', 'Triplet Excited State'):
-            _, header, table = block.rpartition('Electron Dipole Moments of ' + label)
-            if not header:
-                continue
-            sections = re.split(r'^[ \t]*-{5,}[ \t]*$', table, maxsplit=3, flags=re.MULTILINE)
-            if len(sections) == 4:
-                rows = re.findall(r'^[ \t]*(\d+)[ \t]+' + r'[ \t]+'.join([number]*3)
-                                  + r'[ \t]*$', sections[2], re.MULTILINE)
-                moments.update({int(root): (x, y, z) for root, x, y, z in rows})
-        ground = np.array(moments.get(0, [np.nan]*3), dtype=float)
-        scale = -2.541746  # The vacuum table prints electron position moments in a.u.
+        return _vacuum_dipole_changes(block, data, 'Triplet')
     roots = [root for root, spin in zip(data['indices'], data['spins']) if spin == 'Triplet']
     excited = np.array([moments.get(root, [np.nan]*3) for root in roots], dtype=float)
     return scale * (excited.reshape(-1, 3) - ground)
@@ -845,7 +858,7 @@ def _match_compositions(comp_list_1, comp_list_2, dipole_scores, energy_scores=N
 PCM_CORRECTIONS = ("both", "ss")
 
 
-def pega_energias(file, return_matching=False, *, correction="both"):
+def pega_energias(file, return_matching=False, *, correction="both", return_dipoles=False):
     """Read energies and the selected PCM correction, optionally with matching diagnostics."""
     if correction not in PCM_CORRECTIONS:
         raise ValueError("PCM correction must be 'both' or 'ss'.")
@@ -958,6 +971,11 @@ def pega_energias(file, return_matching=False, *, correction="both"):
         y_s,
         y_t,
     )
+    if return_dipoles:
+        # A standalone PCM step has no independently identified vacuum state.
+        result += tuple(_vacuum_dipole_changes(blocks[0], vac_data, spin)[:n]
+                        if len(blocks) >= 3 else np.full((n, 3), np.nan)
+                        for spin, n in (("Singlet", min_len_s), ("Triplet", min_len_t)))
     return result + (matching,) if return_matching else result
 
 #########################################################################################

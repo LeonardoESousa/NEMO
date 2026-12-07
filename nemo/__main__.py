@@ -12,7 +12,7 @@ from nemo import __version__ as nemo_version
 from nemo.analysis import rates, export_results, gather_data, absorption
 # pylint: disable=unbalanced-tuple-unpacking
 
-def interface(correction=None):
+def interface(correction=None, legacy_reorganization=False):
     """
     This function displays a menu of options for the user to choose from
     and prompts the user for input.
@@ -95,7 +95,8 @@ def interface(correction=None):
         )
         states = state.split(",")
         for state in states:
-            absorption(state.strip(), [epsilon, refractive_index], save=True, correction=correction)
+            absorption(state.strip(), [epsilon, refractive_index], save=True, correction=correction,
+                       legacy_reorganization=legacy_reorganization)
     elif operation == "6":
         epsilon, refractive_index = nemo.tools.get_nr()
         print("The rates will be calculated with the following parameters:\n")
@@ -127,7 +128,8 @@ def interface(correction=None):
 
         states = state.split(",")
         for state in states:
-            res, emi = rates(state.strip(), [epsilon, refractive_index], correction=correction)
+            res, emi = rates(state.strip(), [epsilon, refractive_index], correction=correction,
+                             legacy_reorganization=legacy_reorganization)
             export_results(res, emi, [epsilon, refractive_index])
     elif operation == "7":
         state = input(
@@ -165,6 +167,8 @@ def main():
     parser.add_argument('-c', '--check', type=str, help="Run susceptibility check on the specified file.")
 
     parser.add_argument('-g', '--geom', type=str, help="Gets geometry from a log file.")
+    parser.add_argument("--legacy-reorganization", action="store_true",
+                        help="Options 5/6: explicitly reproduce the final-state-only solvent model.")
     parser.add_argument(
         "--correction",
         choices=nemo.parser.PCM_CORRECTIONS,
@@ -218,9 +222,9 @@ def main():
             sys.exit(0)
 
         except FileNotFoundError:
-            interface(args.correction)
+            interface(args.correction, args.legacy_reorganization)
     else:
-        interface(args.correction)
+        interface(args.correction, args.legacy_reorganization)
 
 if __name__ == "__main__":
     sys.exit(main())

@@ -124,8 +124,9 @@ def test_process_amplitude_scaling_preserves_widths_and_ensemble_normalization(i
     np.testing.assert_allclose(after["AvgSigma(eV)"], before["AvgSigma(eV)"], rtol=1e-10)
     np.testing.assert_allclose(emi_after.rate, 4*emi_before.rate)
     np.testing.assert_allclose(details_after["sigma"], details_before["sigma"])
-    np.testing.assert_allclose(before["Rate(s^-1)"], details_before.iloc[:, -len(before):].mean().to_numpy()
-                               / np.r_[analysis.HBAR_EV, np.ones(len(before)-1)])
+    np.testing.assert_allclose(
+        before["Rate(s^-1)"], details_before[before["Transition"]].mean().to_numpy()
+    )
 
 
 def test_absorption_uses_oscillator_weights_without_renormalizing_dark_geometries():

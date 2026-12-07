@@ -285,7 +285,7 @@ def compute_corrected_yields(df, initial_state="S1"):
 class Molecule:
     """Collection of state-specific Ensemble objects for one molecule."""
 
-    def __init__(self, *ensemble_files, name=""):
+    def __init__(self, *ensemble_files, name="", legacy_reorganization=False):
         if (
             len(ensemble_files) == 1
             and isinstance(ensemble_files[0], Iterable)
@@ -299,7 +299,7 @@ class Molecule:
         self.name = name
         self.ensembles = {}
         for file in ensemble_files:
-            ensemble = Ensemble(file, name=name)
+            ensemble = Ensemble(file, name=name, legacy_reorganization=legacy_reorganization)
             state = self._normalize_state(ensemble.initial)
             if state in self.ensembles:
                 raise ValueError(f"Duplicate ensemble for state '{state}'.")

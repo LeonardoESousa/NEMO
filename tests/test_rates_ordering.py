@@ -15,6 +15,9 @@ def crossed_states():
             "t": [[0.1, 1.0, 0.4], [0.1, 0.5, 0.3]]}
     for spin in ("s", "t"):
         for i in range(len(energies[spin][0])):
+            # Signed and non-collinear; distinguish all targets at each geometry.
+            for axis, value in zip("xyz", (1 if spin == "s" else -1, i - 1, i + 1)):
+                data[f"dmu_{spin}{i+1}_{axis}"] = float(value)
             data[f"e_{spin}{i+1}"] = np.array(energies[spin])[:, i]
             data[f"chi_{spin}{i+1}"] = np.array(chis[spin])[:, i]
             data[f"gamma_{spin}{i+1}"] = 0.0
@@ -41,7 +44,7 @@ def test_reorder_rectangular_axes_and_input_preservation():
 
 
 @pytest.mark.parametrize("initial", ["S1", "S2", "T1", "T2"])
-def test_rates_keep_one_state_identity_for_every_process(initial):
+def test_rates_use_nominal_source_across_equilibrium_crossings(initial):
     data = crossed_states()
     spin = initial[0].lower()
     other = "t" if spin == "s" else "s"
@@ -49,17 +52,23 @@ def test_rates_keep_one_state_identity_for_every_process(initial):
     eps, nr = 3., np.sqrt(2.)
     ast, aopt = 0.5, 1. / 3.
     arrays = {}
-    orders = {}
     for label in (spin, other):
         energies = analysis.fetch(data, [f"^e_{label}"])
         chi = analysis.fetch(data, [f"^chi_{label}"])
         arrays[label] = energies, chi
-        # The starting state is equilibrated; the endpoint uses final_state.
-        alpha = ast if label == spin else aopt
-        orders[label] = np.argsort(energies - chi * alpha, axis=1, kind="stable")
-    assert np.any(orders[other] != np.argsort(
-        arrays[other][0] - arrays[other][1]*ast, axis=1, kind="stable"
-    ))
+    e_i, c_i = arrays[spin]
+    e_f, c_f = arrays[other]
+    equilibrium_order = np.argsort(e_i - ast*c_i, axis=1, kind="stable")
+    assert np.any(equilibrium_order[:, rank] != rank)
+    lam = np.empty_like(e_f)
+    for row in range(len(data)):
+        for target in range(e_f.shape[1]):
+            u = np.array([data[f"dmu_{spin}{rank+1}_{a}"][row] for a in "xyz"])
+            v = np.array([data[f"dmu_{other}{target+1}_{a}"][row] for a in "xyz"])
+            cos = np.dot(u, v)/(np.linalg.norm(u)*np.linalg.norm(v))
+            ci, cf = c_i[row, rank], c_f[row, target]
+            lam[row, target] = (ci+cf-2*np.sqrt(ci*cf)*cos)*(ast-aopt)
+    target_order = np.argsort(e_f - ast*c_f + lam, axis=1, kind="stable")
     if spin == "s":
         data = data.drop(columns=[c for c in data if c.startswith(("osce_t", "soc_t"))])
     else:
@@ -70,48 +79,49 @@ def test_rates_keep_one_state_identity_for_every_process(initial):
     )
     if spin == "t": constant /= 3
     expected_radiative = []
-    source_e = np.take_along_axis(arrays[spin][0], orders[spin], axis=1)[:, rank]
-    source_chi = np.take_along_axis(arrays[spin][1], orders[spin], axis=1)[:, rank]
+    source_e = e_i[:, rank]
+    source_chi = c_i[:, rank]
+    oscillator = data[f"osce_{spin}{rank+1}"].to_numpy()
     emission_widths = analysis.total_reorganization_energy(
         source_chi*(ast-aopt), data.kbT[0], source_e-source_chi*(2*ast-aopt),
-        np.array([data[f"osce_{spin}{source+1}"].iloc[row]
-                  for row, source in enumerate(orders[spin][:, rank])])
-        * (source_e-source_chi*(2*ast-aopt))**3/source_e
+        oscillator * (source_e-source_chi*(2*ast-aopt))**3/source_e
     )
     expected_isc = {}
-    for target_rank in range(len(orders[other][0])):
-        ef = np.take_along_axis(arrays[other][0], orders[other], axis=1)[:, target_rank]
-        cf = np.take_along_axis(arrays[other][1], orders[other], axis=1)[:, target_rank]
-        gaps = ef-cf*aopt-(source_e-source_chi*ast)
-        couplings = np.array([data[f"soc_{spin}{source+1}_{other}{target+1}"].iloc[row]
-                              for row, (source, target) in enumerate(zip(
-                                  orders[spin][:, rank], orders[other][:, target_rank]))])
+    isc_prefactor = 2*np.pi / analysis.HBAR_EV
+    if spin == "t":
+        isc_prefactor /= 3
+    for target_rank, targets in enumerate(target_order.T):
+        ef = np.take_along_axis(e_f, target_order, axis=1)[:, target_rank]
+        cf = np.take_along_axis(c_f, target_order, axis=1)[:, target_rank]
+        lambdas = np.take_along_axis(lam, target_order, axis=1)[:, target_rank]
+        gaps = ef-cf*ast + lambdas - (source_e-source_chi*ast)
+        couplings = np.array([data[f"soc_{spin}{rank+1}_{other}{target+1}"].iloc[row]
+                              for row, target in enumerate(targets)])
         widths = analysis.total_reorganization_energy(
-            cf*(ast-aopt), data.kbT[0], gaps, couplings**2, fallback=data.kbT[0]
+            lambdas, data.kbT[0], gaps, couplings**2, fallback=data.kbT[0]
         )
         expected_isc[f"{other.upper()}{target_rank+1}"] = (
-            2*np.pi/analysis.HBAR_EV*couplings**2
+            isc_prefactor*couplings**2
             * np.exp(-gaps**2/(2*widths**2))/(np.sqrt(2*np.pi)*widths)
         )
     if spin == "t":
         photons = source_e-source_chi*(2*ast-aopt)
-        couplings = np.array([data[f"soc_t{source+1}_s0"].iloc[row]
-                              for row, source in enumerate(orders[spin][:, rank])])
+        couplings = data[f"soc_t{rank+1}_s0"].to_numpy()
         widths = analysis.total_reorganization_energy(
             source_chi*(ast-aopt), data.kbT[0], photons, couplings**2, fallback=data.kbT[0]
         )
-        expected_isc["S0"] = (2*np.pi/analysis.HBAR_EV*couplings**2
+        expected_isc["S0"] = (isc_prefactor*couplings**2
                               * np.exp(-photons**2/(2*widths**2))/(np.sqrt(2*np.pi)*widths))
     for row in range(len(data)):
-        source = orders[spin][row, rank]
-        ei, ci = arrays[spin][0][row, source], arrays[spin][1][row, source]
+        ei, ci = source_e[row], source_chi[row]
         photon = ei - ci*ast - ci*(ast-aopt)
         np.testing.assert_allclose(details.eng[row], photon)
         np.testing.assert_allclose(details.sigma[row], emission_widths[row])
-        expected_radiative.append(constant*photon**3/ei*data[f"osce_{spin}{source+1}"][row]/analysis.HBAR_EV)
+        expected_radiative.append(constant*photon**3/ei*oscillator[row]/analysis.HBAR_EV)
         for target, values in expected_isc.items():
             np.testing.assert_allclose(details[f"{initial}~>{target}"][row], values[row],
                                        rtol=1e-10, atol=0)
+    np.testing.assert_allclose(details[f"{initial}->S0"], expected_radiative, rtol=1e-10)
     np.testing.assert_allclose(emission.rate, np.mean(expected_radiative))
     shuffled = data.sample(frac=1, axis=1, random_state=41)
     result, spectrum, breakdown = analysis.rates(initial, (eps, nr), data=shuffled, detailed=True)
