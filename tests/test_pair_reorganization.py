@@ -44,12 +44,13 @@ def test_qchem_global_root_permanent_vectors():
     assert len(parser.pega_energias(log)) == 8
 
 
-def test_excited_state_absorption_gap_and_width():
+def test_excited_state_absorption_uses_nominal_root_at_crossing():
     frame = crossed_states().iloc[:1].copy()
     frame["osc_s2"] = .1
     _, detail = analysis.absorption("S1", (3.,np.sqrt(2)), frame, detailed=True)
     ast, ao = .5, 1/3
     e1, e2, c1, c2 = (frame[c][0] for c in ("e_s1","e_s2","chi_s1","chi_s2"))
+    assert e2 - c2*ast < e1 - c1*ast
     u, v = (frame[[f"dmu_s{r}_{a}" for a in "xyz"]].to_numpy()[0] for r in (1,2))
     cos = u@v/(np.linalg.norm(u)*np.linalg.norm(v))
     lam = (c1+c2-2*np.sqrt(c1*c2)*cos)*(ast-ao)

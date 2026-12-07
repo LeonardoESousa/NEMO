@@ -44,8 +44,10 @@ def test_reorder_rectangular_axes_and_input_preservation():
 
 
 @pytest.mark.parametrize("initial", ["S1", "S2", "T1", "T2"])
-def test_rates_use_nominal_source_across_equilibrium_crossings(initial):
+def test_rates_follow_equilibrium_source_across_crossings(initial):
     data = crossed_states()
+    data["gamma_s2"] = [0., .07]
+    data["gamma_t2"] = [.24, 0.]
     spin = initial[0].lower()
     other = "t" if spin == "s" else "s"
     rank = int(initial[1:]) - 1
@@ -55,20 +57,26 @@ def test_rates_use_nominal_source_across_equilibrium_crossings(initial):
     for label in (spin, other):
         energies = analysis.fetch(data, [f"^e_{label}"])
         chi = analysis.fetch(data, [f"^chi_{label}"])
-        arrays[label] = energies, chi
-    e_i, c_i = arrays[spin]
-    e_f, c_f = arrays[other]
-    equilibrium_order = np.argsort(e_i - ast*c_i, axis=1, kind="stable")
-    assert np.any(equilibrium_order[:, rank] != rank)
+        gamma = analysis.fetch(data, [rf"^gamma_{label}[1-9]\d*$"])
+        arrays[label] = energies, chi, gamma
+    e_i, c_i, g_i = arrays[spin]
+    e_f, c_f, g_f = arrays[other]
+    eq_i = e_i - ast*(c_i + g_i)
+    eq_f = e_f - ast*(c_f + g_f)
+    equilibrium_order = np.argsort(eq_i, axis=1, kind="stable")
+    sources = equilibrium_order[:, rank]
+    rows = np.arange(len(data))
+    assert np.any(sources != rank)
     lam = np.empty_like(e_f)
-    for row in range(len(data)):
+    for row, source in enumerate(sources):
         for target in range(e_f.shape[1]):
-            u = np.array([data[f"dmu_{spin}{rank+1}_{a}"][row] for a in "xyz"])
+            u = np.array([data[f"dmu_{spin}{source+1}_{a}"][row] for a in "xyz"])
             v = np.array([data[f"dmu_{other}{target+1}_{a}"][row] for a in "xyz"])
             cos = np.dot(u, v)/(np.linalg.norm(u)*np.linalg.norm(v))
-            ci, cf = c_i[row, rank], c_f[row, target]
+            ci, cf = c_i[row, source], c_f[row, target]
             lam[row, target] = (ci+cf-2*np.sqrt(ci*cf)*cos)*(ast-aopt)
-    target_order = np.argsort(e_f - ast*c_f + lam, axis=1, kind="stable")
+    vertical_f = eq_f + lam
+    target_order = np.argsort(vertical_f, axis=1, kind="stable")
     if spin == "s":
         data = data.drop(columns=[c for c in data if c.startswith(("osce_t", "soc_t"))])
     else:
@@ -79,24 +87,24 @@ def test_rates_use_nominal_source_across_equilibrium_crossings(initial):
     )
     if spin == "t": constant /= 3
     expected_radiative = []
-    source_e = e_i[:, rank]
-    source_chi = c_i[:, rank]
-    oscillator = data[f"osce_{spin}{rank+1}"].to_numpy()
+    source_e = e_i[rows, sources]
+    source_chi = c_i[rows, sources]
+    photons = eq_i[rows, sources] - source_chi*(ast-aopt)
+    oscillator = np.array([data[f"osce_{spin}{source+1}"].iloc[row]
+                           for row, source in enumerate(sources)])
     emission_widths = analysis.total_reorganization_energy(
-        source_chi*(ast-aopt), data.kbT[0], source_e-source_chi*(2*ast-aopt),
-        oscillator * (source_e-source_chi*(2*ast-aopt))**3/source_e
+        source_chi*(ast-aopt), data.kbT[0], photons, oscillator * photons**3/source_e
     )
+    np.testing.assert_allclose(details[f"chi_{spin}{rank+1}"], source_chi)
     expected_isc = {}
     isc_prefactor = 2*np.pi / analysis.HBAR_EV
     if spin == "t":
         isc_prefactor /= 3
     for target_rank, targets in enumerate(target_order.T):
-        ef = np.take_along_axis(e_f, target_order, axis=1)[:, target_rank]
-        cf = np.take_along_axis(c_f, target_order, axis=1)[:, target_rank]
-        lambdas = np.take_along_axis(lam, target_order, axis=1)[:, target_rank]
-        gaps = ef-cf*ast + lambdas - (source_e-source_chi*ast)
-        couplings = np.array([data[f"soc_{spin}{rank+1}_{other}{target+1}"].iloc[row]
-                              for row, target in enumerate(targets)])
+        lambdas = lam[rows, targets]
+        gaps = vertical_f[rows, targets] - eq_i[rows, sources]
+        couplings = np.array([data[f"soc_{spin}{source+1}_{other}{target+1}"].iloc[row]
+                              for row, (source, target) in enumerate(zip(sources, targets))])
         widths = analysis.total_reorganization_energy(
             lambdas, data.kbT[0], gaps, couplings**2, fallback=data.kbT[0]
         )
@@ -105,19 +113,18 @@ def test_rates_use_nominal_source_across_equilibrium_crossings(initial):
             * np.exp(-gaps**2/(2*widths**2))/(np.sqrt(2*np.pi)*widths)
         )
     if spin == "t":
-        photons = source_e-source_chi*(2*ast-aopt)
-        couplings = data[f"soc_t{rank+1}_s0"].to_numpy()
+        couplings = np.array([data[f"soc_t{source+1}_s0"].iloc[row]
+                              for row, source in enumerate(sources)])
         widths = analysis.total_reorganization_energy(
             source_chi*(ast-aopt), data.kbT[0], photons, couplings**2, fallback=data.kbT[0]
         )
         expected_isc["S0"] = (isc_prefactor*couplings**2
                               * np.exp(-photons**2/(2*widths**2))/(np.sqrt(2*np.pi)*widths))
     for row in range(len(data)):
-        ei, ci = source_e[row], source_chi[row]
-        photon = ei - ci*ast - ci*(ast-aopt)
+        photon = photons[row]
         np.testing.assert_allclose(details.eng[row], photon)
         np.testing.assert_allclose(details.sigma[row], emission_widths[row])
-        expected_radiative.append(constant*photon**3/ei*oscillator[row]/analysis.HBAR_EV)
+        expected_radiative.append(constant*photon**3/source_e[row]*oscillator[row]/analysis.HBAR_EV)
         for target, values in expected_isc.items():
             np.testing.assert_allclose(details[f"{initial}~>{target}"][row], values[row],
                                        rtol=1e-10, atol=0)

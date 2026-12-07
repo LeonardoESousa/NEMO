@@ -719,9 +719,12 @@ def rates(initial, dielec, data=None, ensemble_average=False, detailed=False, *,
         ei, ci, gi = triplets, chi_t, gamma_t
         ef, cf, gf = singlets, chi_s, gamma_s
 
-    # Use the nominal source root, as in the oscillator strengths stored for ESA.
-    chi_i = ci[:, n_state]
-    initial_state = ei[:, n_state] - (chi_i + gi[:, n_state]) * alphast2
+    equilibrium_energies = ei - (ci + gi) * alphast2
+    source_order = np.argsort(equilibrium_energies, axis=1, kind="stable")
+    source = source_order[:, n_state]
+    rows = np.arange(len(source))
+    initial_state = equilibrium_energies[rows, source]
+    chi_i = ci[rows, source]
 
     # Emission Calculations
     constante = (
@@ -733,9 +736,9 @@ def rates(initial, dielec, data=None, ensemble_average=False, detailed=False, *,
         constante *= 1 / 3
     lambda_be = lambda_solvent(chi_i, alphaopt2, alphast2)
     delta_emi = initial_state + data["gamma_s0"].to_numpy() * alphast2 - lambda_be
-    oscs = fetch(data, [rf"^osce_{spin}\d+$"])[:, n_state]
+    oscs = fetch(data, [rf"^osce_{spin}\d+$"])[rows, source]
     # Keep reference transition dipoles fixed at the corrected photon energies.
-    oscs = oscs * delta_emi / ei[:, n_state]
+    oscs = oscs * delta_emi / ei[rows, source]
 
     radiative_width = constante * delta_emi**2 * oscs
     radiative_rate = radiative_width / HBAR_EV
@@ -772,13 +775,13 @@ def rates(initial, dielec, data=None, ensemble_average=False, detailed=False, *,
         check_number_geoms(data)
     # Intersystem Crossing Rates
 
-    # Evaluate and rank the targets in the nominal source's frozen solvent field.
+    # Evaluate and rank the targets in the selected source's frozen solvent field.
     socs = fetch(data, [rf"^soc_{spin}\d+_{other}[1-9]\d*$"])
-    couplings = socs.reshape(number_geoms, ci.shape[1], cf.shape[1])[:, n_state, :]
+    couplings = socs.reshape(number_geoms, ci.shape[1], cf.shape[1])[rows, source]
     if legacy_reorganization:
         lambda_b = lambda_solvent(cf, alphaopt2, alphast2)
     else:
-        ui = _dipole_changes(data, spin, ci.shape[1])[:, n_state, :]
+        ui = _dipole_changes(data, spin, ci.shape[1])[rows, source]
         uf = _dipole_changes(data, other, cf.shape[1])
         lambda_b = pair_reorganization(chi_i[:, None], cf,
                                        ui[:, None, :], uf, alphaopt2, alphast2)
@@ -788,13 +791,14 @@ def rates(initial, dielec, data=None, ensemble_average=False, detailed=False, *,
         np.take_along_axis(x, target_order, axis=1) for x in
         (ef_neq - initial_state[:, None], couplings, lambda_b)
     ]
+    ci = np.take_along_axis(ci, source_order, axis=1)
     cf = np.take_along_axis(cf, target_order, axis=1)
     chi_s, chi_t = (ci, cf) if spin == "s" else (cf, ci)
     final = [f"{other.upper()}{j+1}" for j in range(ef.shape[1])]
     if spin == "t":
         # Ground-state reorganization equals chi_i*(alpha_st-alpha_opt).
         # ISC uses signed E_f(neq)-E_i(eq), opposite the emitted photon energy.
-        socs_s0 = fetch(data, [r"^soc_t\d+_s0$"])[:, n_state]
+        socs_s0 = fetch(data, [r"^soc_t\d+_s0$"])[rows, source]
         socs_complete = np.column_stack((socs_s0, socs_complete))
         ground_gap = delta_emi if legacy_reorganization else -delta_emi
         delta = np.column_stack((ground_gap, delta))
@@ -980,6 +984,7 @@ def absorption(initial, dielec, data=None, save=False, detailed=False, nstates=-
         deltae_lambda =   engs + (gamma_s0 - gammas) * alphast2 - chis * alphaopt2 
 
     else:
+        # LX stores ESA oscillator strengths for the nominal initial root.
         base = fetch(data, [rf"\be_{initial}\b"])
         chi_i = fetch(data, [rf"\bchi_{initial}\b"])
         gamma_i = fetch(data, [rf"\bgamma_{initial}\b"])
