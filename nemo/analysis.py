@@ -860,10 +860,18 @@ class Ensemble(object):
             _ = absorption(self.initial, dielec, data=self.data, save=True, detailed=False)
 
     def emi2wavelength(self, emi):
-        emi_energy = emi['Energy'].to_numpy()
-        emi['Energy'] = 1239.84193 / emi_energy
-        emi['Diffrate'] = emi['Diffrate'] * (1239.84193 / (emi_energy ** 2))
-        emi['Error'] = emi['Error'] * (1239.84193 / (emi_energy ** 2))
+        """Convert emission density per eV to density per nm, in place.
+
+        Keep the historical column names and row order. An increasing energy
+        grid therefore becomes a decreasing wavelength grid.
+        """
+        hc_ev_nm = 1239.84193
+        energy_ev = emi['Energy'].to_numpy()
+        # I_lambda d(lambda) = I_E |dE|; |dE/d(lambda)| = E**2 / (hc).
+        jacobian = energy_ev**2 / hc_ev_nm
+        emi['Energy'] = hc_ev_nm / energy_ev
+        emi['Diffrate'] = emi['Diffrate'] * jacobian
+        emi['Error'] = emi['Error'] * jacobian
         return emi
     
     def abs2wavelength(self, abs_spec):
