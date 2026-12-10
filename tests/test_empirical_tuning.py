@@ -170,3 +170,46 @@ def test_restart_rescores_logs_with_current_selector(tmp_path, monkeypatch):
     ]
     with pytest.raises(ValueError, match=r"td-190-sp"):
         empirical._rescore_restart("fit.npy", [190])
+
+
+def test_relaxed_tuning_resumes_after_acceptable_first_point(tmp_path, monkeypatch):
+    """Reuse the accepted point and continue until the local bracket is exhausted."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "Logs").mkdir()
+    (tmp_path / "fit.npy").touch()
+    (tmp_path / "omega.lx").write_text(
+        "# w(10^3 bohr^-1)     M-distance\n150 0.1000\n"
+        "# Done! Optimized value: 150\n"
+    )
+    for stem in ("OPT-150-", "td-150-sp-"):
+        (tmp_path / "Logs" / f"{stem}.log").touch()
+    monkeypatch.setattr(
+        empirical.sys, "argv",
+        ["empirical_tuning", "geom.in", "4", "0.150", "0.001", "yes", "batch.sh", "fit.npy"],
+    )
+    monkeypatch.setattr(empirical.nemo.parser, "busca_input", lambda _: ("", "", ""))
+    def geometry(log):
+        assert log == "Logs/OPT-150-.log"
+        return np.zeros((1, 3)), ["H"]
+
+    checked = []
+    def score(log, fit, tuning):
+        checked.append((log, tuning))
+        return 0.1, 1
+
+    sampled = []
+    def run(fit, atoms, geometry, nproc, omega, script, rem, state, relax):
+        assert state == 1 and relax
+        sampled.append(int(omega))
+        return 0.2, 1
+
+    monkeypatch.setattr(empirical.nemo.parser, "pega_geom", geometry)
+    monkeypatch.setattr(empirical.nemo.tools, "susceptibility_check", score)
+    monkeypatch.setattr(empirical, "rodar_omega", run)
+    assert empirical.main() is None
+
+    assert sampled == [151, 149]
+    assert checked[0] == ("Logs/td-150-sp-.log", 1)
+    assert checked[-1] == ("Logs/td-150-sp-.log", 2)
+    assert empirical._load_restart()[0] == [149.0, 150.0, 151.0]
+    assert "# Done! Optimized value: 150" in (tmp_path / "omega.lx").read_text()

@@ -13,7 +13,6 @@ import nemo.tools
 
 
 DEFAULT_NUM_ROOTS = 5
-CONFIDENCE_LIMIT = np.sqrt(2.30)
 
 
 def gera_file(template, rem, atoms, geometry, filename, **kwargs):
@@ -290,8 +289,6 @@ def main():
         omegas = [pair[0] for pair in ordered]
         distances = [pair[1] for pair in ordered]
         write_tolog(omegas, distances, "# Best value so far:")
-        if min(distances) <= CONFIDENCE_LIMIT:
-            break
         next_omega = fetch_next_omega(omegas, distances, step)
         if next_omega is None:
             break
