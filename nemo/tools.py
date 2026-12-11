@@ -862,17 +862,29 @@ def batch():
     nproc = input("Number of threads for each individual calculation?\n")
     num = input("Number of calculations in each job?\n")
     try:
-        limite = int(limite)
-        int(nproc)
-        int(num)
+        if min(int(limite), int(nproc), int(num)) < 1:
+            raise ValueError
     except ValueError:
-        nemo.parser.fatal_error("It must be an integer. Goodbye!")
+        nemo.parser.fatal_error("All batch settings must be positive integers. Goodbye!")
 
-    with open("limit.lx", "w",encoding="utf-8") as limit_file:
-        limit_file.write(str(limite))
-    Popen(
-        ["nohup", "nemo_batch_run", script, nproc, num, "&"]
-    )
+    from nemo import slurm_batch
+
+    if slurm_batch.enabled(script):
+        nproc, num, limite = map(str, map(int, (nproc, num, limite)))
+        with open("nemo-slurm.log", "a", encoding="utf-8") as log:
+            Popen(
+                ["nemo_batch_run", script, nproc, num, "--slurm-limit", limite],
+                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        print("Slurm watcher starting. Check nemo-slurm.log for status.")
+    elif os.path.exists(os.path.join("Geometries", slurm_batch.STATE)):
+        nemo.parser.fatal_error("Restore the Slurm marker in batch.sh before resuming.")
+    else:
+        with open("limit.lx", "w", encoding="utf-8") as limit_file:
+            limit_file.write(str(int(limite)))
+        Popen(["nohup", "nemo_batch_run", script, nproc, num])
+
 
 ###############################################################
 

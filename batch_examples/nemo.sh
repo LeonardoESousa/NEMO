@@ -4,12 +4,11 @@
 #SBATCH -N 1
 #SBATCH -n 40
 #SBATCH --partition=xeon40
+set -e
 module load QChem/5.2-multicore
-export $QCLOCALSCR=/scratch/
 
-#This is the key line:
-bash $1
-
-
-rm -rf /scratch/*
-rm slurm*out 
+# Give this job its own Q-Chem scratch directory. Keep Slurm's output.
+export QCLOCALSCR
+QCLOCALSCR=$(mktemp -d "${SLURM_TMPDIR:-${TMPDIR:-/tmp}}/nemo-qchem.XXXXXXXX")
+trap 'rm -rf -- "$QCLOCALSCR"' EXIT
+bash "$1"

@@ -85,6 +85,33 @@ Here is a quick guide on how to use the software. For a detailed tutorial, click
     - Add a bash script file to the folder named `batch.sh`. This file depends on which batch system you use. Examples of this file for users of slurm or task spooler (ts) are presented [here](https://github.com/LeonardoESousa/NEMO/tree/main/batch_examples).
     - Run the `nemo` command again, choose option 2 and follow the instructions. Alternatively, just run all calculations created in the Geometries folder. Once the calculations are running, you may use option 3 to check the progress or option 4 to abort.
 
+### Resuming option 2 on Slurm
+
+Use the [Slurm batch wrapper](batch_examples/batch.sh), or add
+`# NEMO_BACKEND=slurm` to your own `batch.sh` and make its submission command
+`exec sbatch --parsable YOUR_JOB_WRAPPER "$1"`. Use one submission per call,
+run in the existing `Geometries` working directory, and use the local Slurm
+cluster. The wrapper must print one numeric job ID (or the standard
+`Submitted batch job ID` line) on stdout. Slurm's `squeue` and `sacct` must be
+available to the submitting user. Untagged wrappers, including Task Spooler,
+continue to use the original runner.
+
+After a login-node reboot, run option 2 again in the same project with the
+same thread count and batch size. The watcher will reattach to recorded queued
+and running jobs, validate the logs after Slurm reports completion, and submit
+only geometries it has not already submitted. Check `nemo-slurm.log` for status.
+Option 4 stops new submissions without canceling jobs that Slurm has accepted.
+
+Keep the `Geometries/.nemo-slurm` journal, the input files, and the batch
+wrappers unchanged during the run. Jobs launched before enabling this mode
+have no receipts and aren't adopted automatically; wait for those jobs and
+their old watcher to stop before migrating. Archive any incomplete legacy
+logs before starting the new runner. If Slurm is temporarily unavailable,
+the watcher waits without submitting. If it cannot prove that a submission
+was accepted or rejected (for example, the login node rebooted before the job
+ID could be saved), it stops for manual reconciliation and never guesses or
+resubmits. Failed jobs and their logs are not automatically retried.
+
 2. For absorption spectrum simulations:
     - Once all calculations from step 1 are done, run the `nemo` command and choose option 5. Follow the instructions to set the parameters and the spectrum will be generated. 
 
