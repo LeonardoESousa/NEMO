@@ -127,6 +127,6 @@ resubmits. Failed jobs and their logs are not automatically retried.
 
 For better visualization of results, consider using  [**NEMOview**](https://github.com/LeonardoESousa/nemoview). 
 
-## Frozen films
+## Films with dielectric relaxation
 
 See [SOLID.md](SOLID.md) for concentration-dependent postprocessing of existing ensembles.

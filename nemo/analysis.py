@@ -686,7 +686,7 @@ def pair_reorganization(chi_i, chi_f, mu_i, mu_f, alphaopt, alphast):
 ###CALCULATES ISC AND EMISSION RATES & SPECTRA#########################################
 def rates(initial, dielec, data=None, ensemble_average=False, detailed=False, *,
           correction="both", legacy_reorganization=False, radiative_only=False,
-          _site_field=None):
+          _site_field=None, _unrelaxed=False):
     if data is None:
         data = gather_data(initial, save=True, correction=correction)
         kbt = nemo.tools.detect_sigma()
@@ -720,7 +720,14 @@ def rates(initial, dielec, data=None, ensemble_average=False, detailed=False, *,
         ei, ci, gi = triplets, chi_t, gamma_t
         ef, cf, gf = singlets, chi_s, gamma_s
 
+    # Before host relaxation the slow field is still equilibrated to S0.
+    # Retain gamma at static epsilon, exactly as for vertical S0 absorption.
+    gamma_alpha = alphast2
+    if _unrelaxed:
+        alphast2 = alphaopt2
     equilibrium_energies = ei - (ci + gi) * alphast2
+    if _unrelaxed:
+        equilibrium_energies -= gi * (gamma_alpha - alphaopt2)
     if _site_field is not None:
         from nemo.solid import stark
         equilibrium_energies += stark(data, spin, ei.shape[1], _site_field)
@@ -741,7 +748,7 @@ def rates(initial, dielec, data=None, ensemble_average=False, detailed=False, *,
     if spin == "t":
         constante *= 1 / 3
     lambda_be = lambda_solvent(chi_i, alphaopt2, alphast2)
-    delta_emi = initial_state + data["gamma_s0"].to_numpy() * alphast2 - lambda_be
+    delta_emi = initial_state + data["gamma_s0"].to_numpy() * gamma_alpha - lambda_be
     oscs = fetch(data, [rf"^osce_{spin}\d+$"])[rows, source]
     # Keep reference transition dipoles fixed at the corrected photon energies.
     oscs = oscs * delta_emi / ei[rows, source]
@@ -770,7 +777,7 @@ def rates(initial, dielec, data=None, ensemble_average=False, detailed=False, *,
     )
     emi = pd.DataFrame(emi, columns=["Energy", "Diffrate", "Error"])
     if _site_field is not None:
-        emi.attrs["site_eV"] = float(np.mean(initial_state + data["gamma_s0"].to_numpy() * alphast2))
+        emi.attrs["site_eV"] = float(np.mean(initial_state + data["gamma_s0"].to_numpy() * gamma_alpha))
     emi.tdm = tdm
     emi.rate = emi_rate
     emi.error = emi_error
@@ -794,6 +801,8 @@ def rates(initial, dielec, data=None, ensemble_average=False, detailed=False, *,
         lambda_b = pair_reorganization(chi_i[:, None], cf,
                                        ui[:, None, :], uf, alphaopt2, alphast2)
     ef_neq = ef - (gf + cf) * alphast2 + lambda_b
+    if _unrelaxed:
+        ef_neq -= gf * (gamma_alpha - alphaopt2)
     target_order = np.argsort(ef_neq, axis=1, kind="stable")
     delta, socs_complete, lambda_b = [
         np.take_along_axis(x, target_order, axis=1) for x in
@@ -947,7 +956,7 @@ def another_dimension(nstates, *args):
 
 ###COMPUTES ABSORPTION SPECTRA###########################################################
 def absorption(initial, dielec, data=None, save=False, detailed=False, nstates=-1, *,
-               correction="both", legacy_reorganization=False, _site_field=None):
+               correction="both", legacy_reorganization=False, _site_field=None, _unrelaxed=False):
     if data is None:
         data = gather_data(initial, save=True, correction=correction)
         kbt = nemo.tools.detect_sigma()
@@ -986,10 +995,13 @@ def absorption(initial, dielec, data=None, save=False, detailed=False, nstates=-
     chis = chis[:, num:]
     gammas = gammas[:, num:]
     
+    gamma_alpha = alphast2
+    if _unrelaxed:
+        alphast2 = alphaopt2
     lambda_b = lambda_solvent(chis, alphaopt2, alphast2)
 
     if initial == "s0":
-        deltae_lambda =   engs + (gamma_s0 - gammas) * alphast2 - chis * alphaopt2 
+        deltae_lambda =   engs + (gamma_s0 - gammas) * gamma_alpha - chis * alphaopt2
 
     else:
         # LX stores ESA oscillator strengths for the nominal initial root.
@@ -1003,6 +1015,8 @@ def absorption(initial, dielec, data=None, save=False, detailed=False, nstates=-
                                            moments[:, num:], alphaopt2, alphast2)
         final_state = engs - (gammas + chis) * alphast2 + lambda_b
         deltae_lambda = final_state - initial_state
+        if _unrelaxed:
+            deltae_lambda += (gamma_i - gammas) * (gamma_alpha - alphaopt2)
 
     # Keep vacuum transition dipoles fixed at the corrected transition energies.
     if _site_field is not None:

@@ -1,4 +1,4 @@
-"""Frozen films. Units: nm, V/nm, Debye, eV, seconds, g/cm³, g/mol."""
+"""Film kinetics. Units: nm, V/nm, Debye, eV, seconds, g/cm³, g/mol."""
 from dataclasses import dataclass
 
 import numpy as np
@@ -48,12 +48,21 @@ class Film:
     field_rms: float
     sites: int = 128
     seed: int = 0
+    epsilon_static: float | None = None
+    relaxation_time_s: float = 0.
 
     def __post_init__(self):
         _positive(density=self.density, wt_fraction=self.wt_fraction,
                   guest_mass=self.guest_mass, contact_nm=self.contact_nm, n=self.n)
         if self.wt_fraction > 1 or self.n < 1 or self.sites < 1 or not isinstance(self.sites, (int, np.integer)):
             raise ValueError("Require fraction <= 1, n >= 1 and positive integer sites")
+        if np.isnan(self.relaxation_time_s) or self.relaxation_time_s < 0:
+            raise ValueError("relaxation_time_s must be nonnegative")
+        if self.epsilon_static is None:
+            if self.relaxation_time_s != 0:
+                raise ValueError("Specify epsilon_static for time-dependent relaxation")
+        elif not np.isfinite(self.epsilon_static) or self.epsilon_static < self.n**2 - 1e-14:
+            raise ValueError("Require finite epsilon_static >= n²")
         if not np.isfinite(self.field_rms) or self.field_rms < 0:
             raise ValueError("Invalid RMS field")
 
@@ -63,8 +72,14 @@ class Film:
 
     @property
     def dielectric(self):
-        # Fully frozen slow polarization: optical response only in the continuum.
-        return (self.n**2, self.n)
+        return (self.n**2 if self.epsilon_static is None else self.epsilon_static, self.n)
+
+    def _endpoints(self):
+        if self.relaxation_time_s == 0 or self.dielectric[0] == self.n**2:
+            return (False,)
+        if np.isinf(self.relaxation_time_s):
+            return (True,)
+        return (True, False)
 
     def sample(self):
         """Random sequential insertion in a periodic cube. Independent field stream."""
@@ -86,14 +101,40 @@ class Film:
         fields = np.random.default_rng(b).normal(size=xyz.shape) * self.field_rms / np.sqrt(3)
         return xyz, length, fields
 
-    def absorption(self, data, initial="S0", nstates=-1):
-        """Mean absorption over sites, using the same seed as emission."""
+    def absorption(self, data, initial="S0", nstates=-1, *, delay_s=None):
+        """S0 is equilibrated. ESA delay is the age since preparation on this site."""
         if "ensemble" in data and not data.ensemble.str.upper().eq(initial.upper()).all():
             raise ValueError("Use the matching initial-state ensemble")
         _, _, fields = self.sample()
+        endpoints = (False,) if initial.lower() == "s0" else self._endpoints()
+        weights = [1.]
+        if len(endpoints) == 2:
+            if delay_s is None or not np.isfinite(delay_s) or delay_s < 0:
+                raise ValueError("Specify a finite nonnegative delay_s for ESA")
+            x = -delay_s / self.relaxation_time_s
+            weights = [np.exp(x), -np.expm1(x)]
         curves = [analysis.absorption(initial, self.dielectric, data.copy(),
-                                      nstates=nstates, _site_field=f) for f in fields]
-        return _combine(curves, np.ones(self.sites)/self.sites, "Total")
+                                      nstates=nstates, _site_field=f, _unrelaxed=u)
+                  for u in endpoints for f in fields]
+        return _combine(curves, np.repeat(weights, self.sites)/self.sites, "Total")
+
+    def _local(self, data, initial, fields, radiative_only, extra_loss, unrelaxed):
+        curves, channels = [], []
+        for field in fields:
+            result = analysis.rates(initial, self.dielectric, data.copy(),
+                                    radiative_only=radiative_only, _site_field=field,
+                                    _unrelaxed=unrelaxed)
+            if radiative_only:
+                curve = result
+                channels.append({initial.upper()+"->S0": curve.rate})
+            else:
+                table, curve = result
+                channels.append(dict(zip(table.Transition, table["Rate(s^-1)"])))
+            curves.append(curve)
+        rates = pd.DataFrame(channels)
+        rates["extra_loss"] = extra_loss
+        energies = np.array([s.attrs["site_eV"] for s in curves])
+        return curves, rates, energies
 
     def simulate(self, data, initial, *, hop_contact=0., decay_nm=None,
                  cutoff_nm=None, extra_loss=0., radiative_only=False):
@@ -109,28 +150,39 @@ class Film:
         if not np.isfinite(extra_loss) or extra_loss < 0:
             raise ValueError("Invalid extra loss rate")
         xyz, length, fields = self.sample()
-        curves, channels = [], []
-        for field in fields:
-            result = analysis.rates(initial, self.dielectric, data.copy(),
-                                    radiative_only=radiative_only, _site_field=field)
-            if radiative_only:
-                curve = result
-                channels.append({initial.upper()+"->S0": curve.rate})
-            else:
-                table, curve = result
-                channels.append(dict(zip(table.Transition, table["Rate(s^-1)"])))
-            curves.append(curve)
-        rates = pd.DataFrame(channels)
-        rates["extra_loss"] = extra_loss
-        energies = np.array([s.attrs["site_eV"] for s in curves])
-        hops = migration(xyz, length, energies, kbt, self.contact_nm,
-                         hop_contact, decay_nm, cutoff_nm)
+        endpoints = self._endpoints()
+        local = [self._local(data, initial, fields, radiative_only, extra_loss, u)
+                 for u in endpoints]
+        graphs = [migration(xyz, length, e, kbt, self.contact_nm,
+                            hop_contact, decay_nm, cutoff_nm) for _, _, e in local]
+        curves, rates, energies = local[0]
+        hops = graphs[0]
+        relaxed = np.full(self.sites, float(not endpoints[0]))
+        fresh = 1 - relaxed
+        if len(local) == 2:
+            # Integrated balance of relaxed population: t_U/tau = k_out,R t_R.
+            # Eliminating R avoids ill-conditioning even for sub-ps relaxation.
+            rc, rr, re = local[1]
+            out = rr.sum(axis=1, skipna=False).to_numpy() + graphs[1].sum(axis=1).A1
+            if np.any(~np.isfinite(out)) or np.any(out <= 0):
+                raise ValueError("Relaxed state requires a finite exit rate")
+            with np.errstate(over="ignore", divide="ignore"):
+                x = self.relaxation_time_s * out
+                relaxed = 1 / (1 + x)
+                fresh = 1 / (1 + 1 / x)
+            rates = rates.mul(fresh, axis=0) + rr.mul(relaxed, axis=0)
+            hops = diags(fresh) @ hops + diags(relaxed) @ graphs[1]
+            energies = fresh * energies + relaxed * re
+            curves = curves + rc
         times = residence(hops, rates.sum(axis=1, skipna=False).to_numpy())
         sites = pd.DataFrame(np.column_stack((xyz, fields, energies, times)),
                              columns="x y z Fx Fy Fz energy_eV residence_s".split())
         sites["hop_out"] = np.asarray(hops.sum(axis=1)).ravel()
+        sites["relaxed_s"] = times * relaxed
+        sites["unrelaxed_s"] = times * fresh
+        weights = np.r_[times*fresh, times*relaxed] if len(local) == 2 else times
         return FilmResult(sites, rates, hops, rates.T @ times,
-                          _combine(curves, times, "Diffrate"))
+                          _combine(curves, weights, "Diffrate"))
 
 
 @dataclass
@@ -200,11 +252,21 @@ class Host:
     n: float
     screening: float
     source: str
+    epsilon_static: float | None = None
+    relaxation_time_s: float = 0.
 
     def film(self, density, wt_fraction, guest_mass, contact_nm, exclusion_nm, **kwargs):
         _positive(mass=self.mass)
         rho = DENSITY * density * (1-wt_fraction) / self.mass
-        rms = dipolar_rms(rho, self.rms_dipole_D, exclusion_nm, self.screening)
+        kwargs.setdefault("epsilon_static", self.epsilon_static)
+        kwargs.setdefault("relaxation_time_s", self.relaxation_time_s)
+        if "field_rms" in kwargs:
+            rms = kwargs.pop("field_rms")
+        elif kwargs["epsilon_static"] is not None and kwargs["epsilon_static"] > self.n**2:
+            raise ValueError("Specify residual field_rms (0 if unknown) to avoid "
+                             "counting relaxing host dipoles twice")
+        else:
+            rms = dipolar_rms(rho, self.rms_dipole_D, exclusion_nm, self.screening)
         return Film(density, wt_fraction, guest_mass, contact_nm, self.n, rms, **kwargs)
 
     @classmethod

@@ -1,4 +1,4 @@
-# Frozen film calculations
+# Film calculations with dielectric relaxation
 
 Use the Python API with a current option 7 CSV ensemble. No new nuclear sampling
 or changes to the input file are required. Nonzero fields require finite vacuum
@@ -18,7 +18,8 @@ from nemo.solid import Film, Host
 data = pd.read_csv("Ensemble_S1_.lx")
 for w in (0.01, 0.10):
     film = Film(density=1.1, wt_fraction=w, guest_mass=500, contact_nm=0.8,
-                n=1.6, field_rms=0.25, sites=128, seed=13)
+                n=1.6, epsilon_static=6.0, relaxation_time_s=2e-9,
+                field_rms=0.0, sites=128, seed=13)
     for k in (0, 1e9):
         result = film.simulate(data, "S1", hop_contact=k)
         print(w, k, result.yields, result.sites.residence_s.sum())
@@ -32,13 +33,44 @@ for exchange-like hopping. Determine hop_contact separately for each manifold.
 Use radiative_only=True to ignore spin conversion. extra_loss is an optional
 uniform loss rate in s⁻¹ for channels absent from the calculation.
 
+## Dielectric kinetics
+
+Supply epsilon_static ≥ n² and a host reaction-field relaxation time in
+seconds at the film temperature. This is the time constant for the local
+solvation response. A bulk permittivity decay time may require conversion.
+No lifetime or relaxation fraction is needed. Use a time-resolved solvation
+measurement or scan a range if this parameter is unknown.
+
+* Zero time (default) gives ordinary relaxed NEMO at the supplied epsilon.
+  Omitting epsilon_static retains the old optical-only API for zero time.
+* Infinite time (np.inf) leaves the host polarized around S0. For a state j
+  the unrelaxed vertical energy relative to S0 is
+  E_vac + (gamma_s0 − gamma_j) alpha_static − chi_j alpha_optical,
+  plus the residual Stark shift. This retains ground-state prepolarization.
+  No additional slow reorganization or slow thermal variance enters this
+  endpoint. Setting epsilon_static = n² reproduces the older optical model.
+* Finite time tau gives a stochastic switch from unrelaxed U to relaxed R
+  with rate 1/tau on each visit. Both endpoints use the same LX ensemble
+  and residual field. NEMO recomputes root selection, emission, ISC/rISC,
+  bandwidths and hopping at each endpoint. Each hop prepares U at the
+  destination. This neglects polarization memory on revisits. Each endpoint
+  graph uses its own energy differences. The combined kinetics with
+  irreversible relaxation need not satisfy equilibrium detailed balance.
+* Let k_R include all exits from R, including hops. Integrated balance gives
+  t_U/tau = k_R t_R. Eliminating R gives the exact residence-weighted
+  generator for integrated yields in this two-state model. The reported
+  rates, hops and energy_eV are residence-weighted. unrelaxed_s and relaxed_s
+  sum to residence_s per site. For an isolated site the probability of
+  reaching R before exiting U is 1/(1 + tau k_U), where k_U excludes relaxation.
+  The two endpoint spectra are weighted separately. This model can produce
+  two bands and does not resolve continuous spectral diffusion.
+* Ground-state absorption assumes prior S0 equilibrium. For finite-time
+  ESA pass delay_s measured from local excitation. The nominal-root ESA
+  mixture uses exp(−delay_s/tau) for U, ignoring migration and selective
+  depletion. It describes local relaxation only.
+
 ## Model and accounting
 
-* The frozen limit uses epsilon = n² throughout continuum postprocessing.
-  This removes slow solvent stabilization and its 2 lambda kBT variance,
-  retaining optical polarization. It omits any mean frozen reaction field
-  from ground-state prepolarization. Zero field recovers the optical-only
-  reference, not a fully relaxing solution. Ordinary NEMO calls are unchanged.
 * field_rms is the RMS vector magnitude in V/nm. Independent isotropic
   Gaussian sites have component SD field_rms/sqrt(3). Each site shares a
   single field across all roots and geometries. Apply -Δμ·F once before
@@ -76,8 +108,14 @@ wavelength and computational method.
 ```python
 host = Host.load("DPEPO", "hosts.json")
 film = host.film(density=1.1, wt_fraction=0.10, guest_mass=500,
-                 contact_nm=0.8, exclusion_nm=0.9, sites=128, seed=13)
+                 contact_nm=0.8, exclusion_nm=0.9, field_rms=0., sites=128, seed=13)
 ```
+
+With epsilon_static > n², Host.film requires an explicit residual field_rms
+in V/nm. Use zero unless independent frozen disorder is known. The full
+dipolar estimate may overlap with relaxing dipoles, so it is never added
+automatically in this case. In the optical-only model the estimate is used
+when field_rms is omitted.
 
 Obtain mass in g/mol and conformer-weighted RMS ground-state dipole
 in Debye from conformer searches, dispersion-corrected DFT optimizations,

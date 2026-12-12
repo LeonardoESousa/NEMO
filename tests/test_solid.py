@@ -74,3 +74,67 @@ def test_host():
         Host.load("CBP", ROOT/"hosts.json")
     host = Host(500, 4., 1.6, 2.5, "test")
     assert host.film(1., .1, 500, .8, .9).field_rms > 0
+
+
+def polar(tau, **kw):
+    return Film(1, .10, 500, .8, 1.5, epsilon_static=6.,
+                relaxation_time_s=tau, **kw)
+
+
+def test_polar_limits(monkeypatch):
+    d = ensemble(monkeypatch)
+    d["gamma_s0"] = .15
+    d["gamma_s1"] = .11
+    fast = polar(0, sites=1, field_rms=0).simulate(d, "S1")
+    ref, _ = analysis.rates("S1", (6., 1.5), d.copy())
+    np.testing.assert_allclose(fast.rates.iloc[0, :-1], ref["Rate(s^-1)"])
+    slow = polar(np.inf, sites=1, field_rms=0).simulate(d, "S1")
+    expected = (analysis.fetch(d, ["^e_s"]) - analysis.fetch(d, ["^chi_s[1-9]"])*1.25/3.25
+                + (.15-analysis.fetch(d, ["^gamma_s[1-9]"]))*5/7)
+    assert slow.sites.energy_eV[0] == pytest.approx(expected.min(axis=1).mean())
+    assert fast.sites.unrelaxed_s[0] == slow.sites.relaxed_s[0] == 0
+
+
+@pytest.mark.parametrize("initial", ["S1", "T1"])
+def test_relaxation_vs_explicit_generator(monkeypatch, initial):
+    d = ensemble(monkeypatch, initial)
+    n, tau = 4, 2e-9
+
+    def run(t):
+        return polar(t, sites=n, field_rms=.2).simulate(
+            d, initial, hop_contact=3e10, extra_loss=2e7)
+
+    u, r, mixed = run(np.inf), run(0), run(tau)
+    # Row generator for U -> R at the same site, all arrivals in U.
+    q = np.block([[u.hops.toarray(), np.eye(n)/tau],
+                  [r.hops.toarray(), np.zeros((n, n))]])
+    exits = np.vstack((u.rates, r.rates))
+    q -= np.diag(q.sum(axis=1) + exits.sum(axis=1))
+    t = np.linalg.solve(-q.T, np.r_[np.ones(n)/n, np.zeros(n)])
+    np.testing.assert_allclose(t, np.r_[mixed.sites.unrelaxed_s, mixed.sites.relaxed_s])
+    np.testing.assert_allclose(t @ exits, mixed.yields)
+    y = mixed.spectrum.photons_per_eV.values
+    assert np.sum((y[:-1]+y[1:])*np.diff(mixed.spectrum.Energy)/2) == pytest.approx(mixed.yields.iloc[0])
+
+
+def test_absorption_clock(monkeypatch):
+    d = ensemble(monkeypatch, "S0")
+    f = polar(1e-9, sites=1, field_rms=0)
+    pd.testing.assert_frame_equal(f.absorption(d), polar(0, sites=1, field_rms=0).absorption(d))
+    d = ensemble(monkeypatch)
+    with pytest.raises(ValueError, match="delay_s"):
+        f.absorption(d, "S1")
+    a, b, c = [f.absorption(d, "S1", delay_s=t) for t in (0, 1e-9, 1)]
+    np.testing.assert_allclose(b.Total, a.Total/np.e + c.Total*(1-1/np.e))
+
+
+def test_host_relaxation():
+    for t in (-1, np.nan):
+        with pytest.raises(ValueError):
+            polar(t, field_rms=0)
+    host = Host(500, 4., 1.6, 2.5, "test", 6., 1e-9)
+    with pytest.raises(ValueError, match="residual"):
+        host.film(1., .1, 500, .8, .9)
+    film = host.film(1., .1, 500, .8, .9, field_rms=0)
+    assert film.relaxation_time_s == 1e-9
+    assert film.dielectric == (6., 1.6)

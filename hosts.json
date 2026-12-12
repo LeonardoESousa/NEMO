@@ -4,6 +4,8 @@
     "rms_dipole_D": null,
     "n": null,
     "screening": null,
+    "epsilon_static": null,
+    "relaxation_time_s": null,
     "source": null
   },
   "CBP": {
@@ -11,6 +13,8 @@
     "rms_dipole_D": null,
     "n": null,
     "screening": null,
+    "epsilon_static": null,
+    "relaxation_time_s": null,
     "source": "Mass https://www.ossila.com/products/cbp"
   },
   "DPEPO": {
@@ -18,6 +22,8 @@
     "rms_dipole_D": null,
     "n": null,
     "screening": null,
+    "epsilon_static": null,
+    "relaxation_time_s": null,
     "source": "Mass https://static.cymitquimica.com/products/IN/pdf/sds-DA00G60D.pdf"
   }
 }
