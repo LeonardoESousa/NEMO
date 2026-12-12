@@ -13,42 +13,39 @@ def test_fetch_next_omega_expands_then_refines():
     ) == 180
 
 
-def test_rodar_omega_optimizes_s1_then_runs_empirical_sp(monkeypatch):
+def test_rodar_omega_reoptimizes_matched_state_at_same_omega(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
     generated = []
-    checks = []
+    matches = iter([(1.25, 2), (0.50, 2)])
+    optimized = iter([1, 2])
 
-    def fake_generate(template, rem, atoms, geometry, filename, **kwargs):
+    def generate(template, rem, atoms, geometry, filename, **kwargs):
         generated.append((template, filename, kwargs))
+        (tmp_path / filename).write_text(template)
         return filename
 
-    monkeypatch.setattr(empirical, "gera_file", fake_generate)
-    monkeypatch.setattr(
-        empirical, "_run_input", lambda filename, batch, nproc: filename[:-3] + "log"
-    )
-    monkeypatch.setattr(empirical, "_archive", lambda *files: None)
-    monkeypatch.setattr(
-        empirical.nemo.parser,
-        "pega_geom",
-        lambda _: (np.ones((1, 3)), ["H"]),
-    )
+    def run(filename, *_):
+        log = filename[:-3] + "log"
+        (tmp_path / log).write_text("Q-Chem output")
+        return log
 
-    def fake_check(log, fit=None, tuning=0):
-        checks.append(log)
-        return 1.25, 2
-
-    monkeypatch.setattr(empirical.nemo.tools, "susceptibility_check", fake_check)
+    monkeypatch.setattr(empirical, "gera_file", generate)
+    monkeypatch.setattr(empirical, "_run_input", run)
+    monkeypatch.setattr(empirical, "_opt_endpoint", lambda _: object())
+    monkeypatch.setattr(empirical, "_require_same_geometry", lambda *_: None)
+    monkeypatch.setattr(empirical, "_same_state_root", lambda *_: next(optimized))
+    monkeypatch.setattr(empirical.nemo.parser, "pega_geom", lambda _: (np.ones((1, 3)), ["H"]))
+    monkeypatch.setattr(empirical.nemo.tools, "susceptibility_check", lambda *_a, **_kw: next(matches))
 
     distance, root = empirical.rodar_omega(
         "fit.npy", ["H"], np.zeros((1, 3)), 4, 150, "batch.sh", "$rem\n$end"
     )
-
-    assert (distance, root) == (1.25, 2)
-    assert [item[0] for item in generated] == [
-        "state_tracking_opt",
-        "empirical",
-    ]
-    assert generated[0][2]["state"] == 1
-    assert checks == ["td-150-sp-.log"]
+    assert (distance, root) == (0.50, 2)
+    assert [row[2]["state"] for row in generated if row[0] == "state_tracking_opt"] == [1, 2]
+    assert {row[2]["omega"] for row in generated} == {"150"}
+    assert len({row[1] for row in generated}) == 4
+    assert (tmp_path / "Logs/unaccepted-150-try-01/OPT-150-.log").is_file()
+    assert (tmp_path / "Logs/td-150-sp-.log").is_file()
 
 
 def test_rodar_omega_can_skip_optimization(monkeypatch):
@@ -188,6 +185,9 @@ def test_relaxed_tuning_resumes_after_acceptable_first_point(tmp_path, monkeypat
         ["empirical_tuning", "geom.in", "4", "0.150", "0.001", "yes", "batch.sh", "fit.npy"],
     )
     monkeypatch.setattr(empirical.nemo.parser, "busca_input", lambda _: ("", "", ""))
+    monkeypatch.setattr(empirical, "_opt_endpoint", lambda _: None)
+    monkeypatch.setattr(empirical, "_require_same_geometry", lambda *_: None)
+    monkeypatch.setattr(empirical, "_same_state_root", lambda *_: 1)
     def geometry(log):
         assert log == "Logs/OPT-150-.log"
         return np.zeros((1, 3)), ["H"]
@@ -204,6 +204,7 @@ def test_relaxed_tuning_resumes_after_acceptable_first_point(tmp_path, monkeypat
         return 0.2, 1
 
     monkeypatch.setattr(empirical.nemo.parser, "pega_geom", geometry)
+    monkeypatch.setattr(empirical.nemo.parser, "pega_geom_qchem", geometry)
     monkeypatch.setattr(empirical.nemo.tools, "susceptibility_check", score)
     monkeypatch.setattr(empirical, "rodar_omega", run)
     assert empirical.main() is None
@@ -213,3 +214,90 @@ def test_relaxed_tuning_resumes_after_acceptable_first_point(tmp_path, monkeypat
     assert checked[-1] == ("Logs/td-150-sp-.log", 2)
     assert empirical._load_restart()[0] == [149.0, 150.0, 151.0]
     assert "# Done! Optimized value: 150" in (tmp_path / "omega.lx").read_text()
+    assert "Best verified sampled relaxed point" in (tmp_path / "omega_final.lx").read_text()
+    assert "across ω was not certified" in (tmp_path / "omega_final.lx").read_text()
+
+
+
+def _excitation(root, energy, strength, occ):
+    return (
+        f" Excited state   {root}: excitation energy (eV) = {energy:12.4f}\n"
+        f"    Strength   : {strength:.6f}\n"
+        f"    D( {occ:4d}) --> V(    1) amplitude = 0.9200\n"
+    )
+
+
+def test_endpoint_is_mapped_by_character_not_root_number(tmp_path):
+    opt = tmp_path / "opt.log"
+    sp = tmp_path / "sp.log"
+    old = _excitation(2, 2.6, 0.25, 23)
+    opt.write_text(old + " Stored State: 2\nOPTIMIZATION CONVERGED\n" + empirical._QCHEM_END)
+    sp.write_text(
+        _excitation(1, 2.6, 0.25, 23)
+        + _excitation(2, 2.601, 0.25, 24)
+        + empirical._QCHEM_END + "\n"
+        + _excitation(2, 2.6, 0.25, 23)
+        + empirical._QCHEM_END
+    )
+    assert empirical._same_state_root(empirical._opt_endpoint(opt), sp) == 1
+    sp.write_text(
+        _excitation(1, 2.6, 0.25, 23)
+        + _excitation(2, 2.601, 0.25, 23)
+        + empirical._QCHEM_END + "\n" + empirical._QCHEM_END
+    )
+    with pytest.raises(empirical.RelaxedTrialError, match="uniquely"):
+        empirical._same_state_root(empirical._opt_endpoint(opt), sp)
+
+
+@pytest.mark.parametrize("convergence,tracking,message", [
+    ("Optimization reached max iterations", "", "did not converge"),
+    ("OPTIMIZATION CONVERGED", "Characther changed, choosing by energy", "lost state tracking"),
+])
+def test_bad_optimizer_cannot_enter_relaxed_objective(tmp_path, convergence, tracking, message):
+    p = tmp_path / "opt.log"
+    p.write_text(_excitation(1, 2.5, 0.5, 23) + f"{tracking}\nStored State: 1\n{convergence}\n" + empirical._QCHEM_END)
+    with pytest.raises(empirical.RelaxedTrialError, match=message):
+        empirical._opt_endpoint(p)
+
+
+def test_archive_replay_does_not_accept_other_states_geometry(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "Logs").mkdir()
+    (tmp_path / "Logs/OPT-170-.log").touch()
+    (tmp_path / "Logs/td-170-sp-.log").touch()
+    monkeypatch.setattr(empirical, "_opt_endpoint", lambda _: None)
+    monkeypatch.setattr(empirical, "_require_same_geometry", lambda *_: None)
+    monkeypatch.setattr(empirical, "_same_state_root", lambda *_: 2)
+    monkeypatch.setattr(empirical.nemo.parser, "pega_geom_qchem", lambda _: (np.zeros((1, 3)), ["H"]))
+    monkeypatch.setattr(empirical.nemo.tools, "susceptibility_check", lambda *_a, **_kw: (2.926, 1))
+    with pytest.raises(empirical.RelaxedTrialError, match="matched S1, optimized S2"):
+        empirical._rescore_restart("fit.npy", [170], relax=True)
+
+
+def test_same_omega_state_cycle_stops_without_a_score(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    roots = iter([1, 2])
+    winners = iter([(0.1, 2), (0.2, 1)])
+    monkeypatch.setattr(empirical, "gera_file", lambda _t, _r, _a, _g, fn, **_kw: fn)
+    monkeypatch.setattr(empirical, "_run_input", lambda fn, *_: fn[:-3] + "log")
+    monkeypatch.setattr(empirical, "_opt_endpoint", lambda _: None)
+    monkeypatch.setattr(empirical, "_require_same_geometry", lambda *_: None)
+    monkeypatch.setattr(empirical, "_same_state_root", lambda *_: next(roots))
+    monkeypatch.setattr(empirical.nemo.parser, "pega_geom", lambda _: (np.ones((1, 3)), ["H"]))
+    monkeypatch.setattr(empirical.nemo.tools, "susceptibility_check", lambda *_a, **_kw: next(winners))
+    with pytest.raises(empirical.RelaxedTrialError, match="no self-consistent geometry"):
+        empirical.rodar_omega("fit.npy", ["H"], np.zeros((1, 3)), 4, 170, "batch.sh", "")
+    assert not (tmp_path / "Logs/td-170-sp-.log").exists()
+
+
+
+def test_sp_must_be_on_the_optimized_geometry(monkeypatch):
+    x = np.array([[0., 0., 0.], [1., 0., 0.], [0., 2., 0.], [0., 0., 3.]])
+    symbols = ["C", "N", "O", "H"]
+    rot = np.array([[0., -1., 0.], [1., 0., 0.], [0., 0., 1.]])
+    y = x @ rot + np.array([3., 1., 2.])
+    monkeypatch.setattr(empirical.nemo.parser, "pega_geom_qchem", lambda _: (y, symbols))
+    empirical._require_same_geometry(x, symbols, "sp.log")
+    y[-1, -1] += 0.01
+    with pytest.raises(empirical.RelaxedTrialError, match="SP geometry differs"):
+        empirical._require_same_geometry(x, symbols, "sp.log")
