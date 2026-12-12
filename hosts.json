@@ -1,0 +1,23 @@
+{
+  "Zeonex": {
+    "mass": null,
+    "rms_dipole_D": null,
+    "n": null,
+    "screening": null,
+    "source": null
+  },
+  "CBP": {
+    "mass": 484.59,
+    "rms_dipole_D": null,
+    "n": null,
+    "screening": null,
+    "source": "Mass https://www.ossila.com/products/cbp"
+  },
+  "DPEPO": {
+    "mass": 570.55,
+    "rms_dipole_D": null,
+    "n": null,
+    "screening": null,
+    "source": "Mass https://static.cymitquimica.com/products/IN/pdf/sds-DA00G60D.pdf"
+  }
+}

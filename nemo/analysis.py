@@ -685,7 +685,8 @@ def pair_reorganization(chi_i, chi_f, mu_i, mu_f, alphaopt, alphast):
 
 ###CALCULATES ISC AND EMISSION RATES & SPECTRA#########################################
 def rates(initial, dielec, data=None, ensemble_average=False, detailed=False, *,
-          correction="both", legacy_reorganization=False, radiative_only=False):
+          correction="both", legacy_reorganization=False, radiative_only=False,
+          _site_field=None):
     if data is None:
         data = gather_data(initial, save=True, correction=correction)
         kbt = nemo.tools.detect_sigma()
@@ -720,6 +721,11 @@ def rates(initial, dielec, data=None, ensemble_average=False, detailed=False, *,
         ef, cf, gf = singlets, chi_s, gamma_s
 
     equilibrium_energies = ei - (ci + gi) * alphast2
+    if _site_field is not None:
+        from nemo.solid import stark
+        equilibrium_energies += stark(data, spin, ei.shape[1], _site_field)
+        if not radiative_only:
+            ef = ef + stark(data, other, ef.shape[1], _site_field)
     source_order = np.argsort(equilibrium_energies, axis=1, kind="stable")
     source = source_order[:, n_state]
     rows = np.arange(len(source))
@@ -763,6 +769,8 @@ def rates(initial, dielec, data=None, ensemble_average=False, detailed=False, *,
         (x_axis[:, np.newaxis], mean_y[:, np.newaxis], error[:, np.newaxis])
     )
     emi = pd.DataFrame(emi, columns=["Energy", "Diffrate", "Error"])
+    if _site_field is not None:
+        emi.attrs["site_eV"] = float(np.mean(initial_state + data["gamma_s0"].to_numpy() * alphast2))
     emi.tdm = tdm
     emi.rate = emi_rate
     emi.error = emi_error
@@ -939,7 +947,7 @@ def another_dimension(nstates, *args):
 
 ###COMPUTES ABSORPTION SPECTRA###########################################################
 def absorption(initial, dielec, data=None, save=False, detailed=False, nstates=-1, *,
-               correction="both", legacy_reorganization=False):
+               correction="both", legacy_reorganization=False, _site_field=None):
     if data is None:
         data = gather_data(initial, save=True, correction=correction)
         kbt = nemo.tools.detect_sigma()
@@ -997,6 +1005,12 @@ def absorption(initial, dielec, data=None, save=False, detailed=False, nstates=-
         deltae_lambda = final_state - initial_state
 
     # Keep vacuum transition dipoles fixed at the corrected transition energies.
+    if _site_field is not None:
+        from nemo.solid import stark
+        shifts = stark(data, spin, num + engs.shape[1], _site_field)
+        deltae_lambda += shifts[:, num:]
+        if num:
+            deltae_lambda -= shifts[:, num-1:num]
     vacuum_gap = engs if initial == "s0" else engs - base
     oscs = oscs * deltae_lambda / vacuum_gap
 
