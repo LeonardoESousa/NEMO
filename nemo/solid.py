@@ -250,16 +250,25 @@ class Host:
     mass: float
     rms_dipole_D: float
     n: float
-    screening: float
+    screening: float | None
     source: str
     epsilon_static: float | None = None
-    relaxation_time_s: float = 0.
+    relaxation_time_s: float | None = None
+    group_weights: tuple = ()
+    weighting: str = ""
+    wavelength_nm: float | None = None
 
     def film(self, density, wt_fraction, guest_mass, contact_nm, exclusion_nm, **kwargs):
         _positive(mass=self.mass)
         rho = DENSITY * density * (1-wt_fraction) / self.mass
+        if self.group_weights and "field_rms" not in kwargs:
+            # Gas-phase dipoles alone do not calibrate static film disorder.
+            kwargs["field_rms"] = 0.
         kwargs.setdefault("epsilon_static", self.epsilon_static)
-        kwargs.setdefault("relaxation_time_s", self.relaxation_time_s)
+        if self.group_weights and kwargs["epsilon_static"] is not None and kwargs["epsilon_static"] > self.n**2:
+            if "relaxation_time_s" not in kwargs and self.relaxation_time_s is None:
+                raise ValueError("Supply compatible film relaxation_time_s for a polar calculation")
+        kwargs.setdefault("relaxation_time_s", self.relaxation_time_s or 0.)
         if "field_rms" in kwargs:
             rms = kwargs.pop("field_rms")
         elif kwargs["epsilon_static"] is not None and kwargs["epsilon_static"] > self.n**2:
@@ -270,10 +279,38 @@ class Host:
         return Film(density, wt_fraction, guest_mass, contact_nm, self.n, rms, **kwargs)
 
     @classmethod
-    def load(cls, name, database):
+    def load(cls, name, database, *, wavelength_nm=None, gas_temperature_K=300.,
+             measured_n=None, optical_source=None):
         import json
         with open(database, encoding="utf-8") as handle:
             record = json.load(handle)[name]
+        if "baseline" in record:
+            from pathlib import Path
+            if wavelength_nm is None:
+                raise ValueError("Specify wavelength_nm for a measured film index")
+            _positive(wavelength_nm=wavelength_nm, gas_temperature_K=gas_temperature_K)
+            if measured_n is None:
+                optics = next((o for o in record["optics"] if o["wavelength_nm"] == wavelength_nm), None)
+                if optics is None:
+                    raise ValueError("No measured index at this wavelength. Supply measured_n and optical_source")
+                measured_n, optical_source = optics["n"], optics["source"]
+            if not optical_source or not np.isfinite(measured_n) or measured_n < 1:
+                raise ValueError("Require measured_n >= 1 and optical_source")
+            baseline = json.loads((Path(database).parent/record["baseline"]).read_text())
+            if baseline["host"] != name:
+                raise ValueError("Host data mismatch")
+            groups = baseline["records"]
+            energy = np.array([g["E_Eh"] for g in groups])
+            mu = np.array([g["dipole_D"] for g in groups])
+            weights = np.exp(-(energy-energy.min())*315775.0248/gas_temperature_K)
+            weights /= weights.sum()
+            rms = np.sqrt(weights @ np.sum(mu**2, axis=1))
+            method = (f"Gas-phase electronic Boltzmann at {gas_temperature_K:g} K, "
+                      "wB97X-D/def2-TZVP, unit group degeneracy, no thermal corrections")
+            return cls(record["mass"], float(rms), measured_n, None,
+                       f'{record["source"]}, {record["baseline"]}, {optical_source}',
+                       group_weights=tuple(weights.tolist()), weighting=method,
+                       wavelength_nm=wavelength_nm)
         if None in record.values():
             raise ValueError(f"Uncalibrated host {name}. Supply the missing host data.")
         return cls(**record)

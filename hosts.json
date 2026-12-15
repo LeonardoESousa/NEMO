@@ -10,20 +10,38 @@
   },
   "CBP": {
     "mass": 484.59,
-    "rms_dipole_D": null,
-    "n": null,
-    "screening": null,
-    "epsilon_static": null,
-    "relaxation_time_s": null,
-    "source": "Mass https://www.ossila.com/products/cbp"
+    "source": "Mass https://www.ossila.com/products/cbp",
+    "baseline": "host_data/gas_phase_baseline_20261213/CBP.json",
+    "optics": [
+      {
+        "wavelength_nm": 632.8,
+        "n": 1.8,
+        "source": "Quartz film, OPAL 2025 Table 1 https://www.sensorsportal.com/OPAL_2025/OPAL_2025_Proceedings.pdf#page=91"
+      }
+    ]
   },
   "DPEPO": {
-    "mass": 570.55,
-    "rms_dipole_D": null,
-    "n": null,
-    "screening": null,
-    "epsilon_static": null,
-    "relaxation_time_s": null,
-    "source": "Mass https://static.cymitquimica.com/products/IN/pdf/sds-DA00G60D.pdf"
+    "mass": 570.564523996,
+    "source": "Mass from baseline properties.json",
+    "baseline": "host_data/gas_phase_baseline_20261213/DPEPO.json",
+    "optics": [
+      {
+        "wavelength_nm": 632.8,
+        "n": 1.65,
+        "source": "Quartz film, OPAL 2025 Table 1 https://www.sensorsportal.com/OPAL_2025/OPAL_2025_Proceedings.pdf#page=91"
+      }
+    ]
+  },
+  "mCP": {
+    "mass": 408.49,
+    "source": "Mass https://www.mendelchemicals.com/product/mcp",
+    "baseline": "host_data/gas_phase_baseline_20261213/mCP.json",
+    "optics": [
+      {
+        "wavelength_nm": 632.8,
+        "n": 1.72,
+        "source": "Quartz film, OPAL 2025 Table 1 https://www.sensorsportal.com/OPAL_2025/OPAL_2025_Proceedings.pdf#page=91"
+      }
+    ]
   }
 }

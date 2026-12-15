@@ -101,17 +101,38 @@ measurement or scan a range if this parameter is unknown.
 
 ## Calibrating hosts
 
-Complete the records in hosts.json before use. Null values deliberately
-prevent loading. Keep source information including grade, processing,
-wavelength and computational method.
+CBP, mCP and DPEPO have separate gas-phase records. To regenerate from
+the extracted 20261213 export run `python scripts/import_hosts.py DIRECTORY`.
+It verifies all 19 SHA-256 entries before writing any host. Portable JSON
+keeps the input hashes, group IDs, energies (Hartree), dipoles (D), electronic
+polarizabilities (bohr³), lowest frequencies and atom-ordered rows
+[element, x, y, z, CHELPG charge] in Å and e. Job metadata, cluster paths
+and unvalidated diffuse runs are excluded.
+
+The loader uses gas-phase electronic Boltzmann weights proportional to
+exp[−(E_i−E_min)/(k_B T)] at gas_temperature_K=300 by default, with one
+representative per group and unit degeneracies. Energies are ωB97X-D/def2-TZVP
+on verified def2-SVP minima. No entropy or zero-point correction is included.
+The RMS is sqrt(sum_i w_i |μ_i|²). Inspect group_weights in group order and
+weighting for provenance. These gas-phase weights do not establish film populations.
+
+The only bundled optical points are quartz-supported film measurements at
+632.8 nm (OPAL 2025, Table 1). The example checks the software at that
+reference wavelength. For another wavelength supply wavelength_nm, measured_n
+and optical_source from compatible film dispersion data, e.g.
+[Zenodo 15051868](https://zenodo.org/records/15051868).
+Static permittivity, screening and relaxation times remain uncalibrated.
+For these gas-phase records Host.film defaults to zero residual field.
+The illustrative packing inputs below have no effect with one site and zero hopping.
 
 ```python
-host = Host.load("DPEPO", "hosts.json")
+host = Host.load("DPEPO", "hosts.json", wavelength_nm=632.8)
 film = host.film(density=1.1, wt_fraction=0.10, guest_mass=500,
-                 contact_nm=0.8, exclusion_nm=0.9, field_rms=0., sites=128, seed=13)
+                 contact_nm=0.8, exclusion_nm=0.9, field_rms=0., sites=1)
+result = film.simulate(data, "S1", hop_contact=0.)
 ```
 
-With epsilon_static > n², Host.film requires an explicit residual field_rms
+For separately calibrated dipolar models with epsilon_static > n², Host.film requires an explicit residual field_rms
 in V/nm. Use zero unless independent frozen disorder is known. The full
 dipolar estimate may overlap with relaxing dipoles, so it is never added
 automatically in this case. In the optical-only model the estimate is used

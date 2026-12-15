@@ -71,7 +71,7 @@ def test_film(monkeypatch):
 
 def test_host():
     with pytest.raises(ValueError, match="Uncalibrated"):
-        Host.load("CBP", ROOT/"hosts.json")
+        Host.load("Zeonex", ROOT/"hosts.json")
     host = Host(500, 4., 1.6, 2.5, "test")
     assert host.film(1., .1, 500, .8, .9).field_rms > 0
 
@@ -138,3 +138,33 @@ def test_host_relaxation():
     film = host.film(1., .1, 500, .8, .9, field_rms=0)
     assert film.relaxation_time_s == 1e-9
     assert film.dielectric == (6., 1.6)
+
+
+@pytest.mark.parametrize("name,count,rms", [
+    ("CBP", 2, 4.576906076e-5), ("mCP", 2, 1.373793568), ("DPEPO", 9, 3.138432844)])
+def test_verified_hosts(name, count, rms, monkeypatch):
+    host = Host.load(name, ROOT/"hosts.json", wavelength_nm=632.8)
+    assert len(host.group_weights) == count
+    assert sum(host.group_weights) == pytest.approx(1)
+    assert host.rms_dipole_D == pytest.approx(rms)
+    assert "300 K" in host.weighting
+    assert host.epsilon_static is host.relaxation_time_s is host.screening is None
+    film = host.film(1., .01, 500, .8, .9, sites=1)
+    assert film.field_rms == 0 and film.dielectric == (host.n**2, host.n)
+    d = ensemble(monkeypatch)
+    run = film.simulate(d, "S1")
+    assert run.hops.nnz == 0
+    base, _ = analysis.rates("S1", film.dielectric, d.copy())
+    np.testing.assert_allclose(run.rates.iloc[0, :-1], base["Rate(s^-1)"])
+
+
+def test_require_optical_provenance():
+    for nm in (None, 375, 530):
+        with pytest.raises(ValueError, match="wavelength"):
+            Host.load("mCP", ROOT/"hosts.json", wavelength_nm=nm)
+    with pytest.raises(ValueError, match="optical_source"):
+        Host.load("CBP", ROOT/"hosts.json", wavelength_nm=375, measured_n=1.8)
+    h = Host.load("CBP", ROOT/"hosts.json", wavelength_nm=375, measured_n=1.8,
+                  optical_source="synthetic test")
+    with pytest.raises(ValueError, match="relaxation_time_s"):
+        h.film(1., .1, 500, .8, .9, epsilon_static=6.)
