@@ -9,9 +9,11 @@ from functools import partial
 import numpy as np
 import pandas as pd
 from scipy.optimize import brentq
+from scipy.integrate import trapezoid
 import nemo.tools
 import nemo.parser
 import nemo.eom
+from nemo import storage, vibronic
 
 # pylint: disable=unbalanced-tuple-unpacking
 
@@ -385,10 +387,11 @@ def _build_gather_dataframe(initial, files, total_states, calculation_type, eps_
 
 
 ###SAVES ENSEMBLE DATA#################################################################
-def gather_data(initial, save=True, filename=None, source_dir=None, *, correction="both"):
+def gather_data(initial, save=True, filename=None, source_dir=None, *, correction="both", kbt=None):
     if correction not in nemo.parser.PCM_CORRECTIONS:
         raise ValueError("PCM correction must be 'both' or 'ss'.")
-    kbt = nemo.tools.detect_sigma()
+    if kbt is None:
+        kbt = nemo.tools.detect_sigma()
 
     if filename is None:
         files = check_normal("Geometries")
@@ -726,6 +729,11 @@ def rates(initial, dielec, data=None, ensemble_average=False, detailed=False, *,
     initial_state = equilibrium_energies[rows, source]
     chi_i = ci[rows, source]
 
+    pairs = data.attrs.get("fc", {})
+    if pairs and (len(data) != 1 or source[0] != n_state or
+                  initial.upper() != data.ensemble.iloc[0]):
+        raise ValueError("FC initial root changed under solvent ordering. Recheck state identity.")
+    ground = pairs.get("S0")
     # Emission Calculations
     constante = (
         (refractive_index**2)
@@ -738,6 +746,7 @@ def rates(initial, dielec, data=None, ensemble_average=False, detailed=False, *,
     delta_emi = initial_state + data["gamma_s0"].to_numpy() * alphast2 - lambda_be
     oscs = fetch(data, [rf"^osce_{spin}\d+$"])[rows, source]
     # Keep reference transition dipoles fixed at the corrected photon energies.
+    strength = oscs / ei[rows, source]
     oscs = oscs * delta_emi / ei[rows, source]
 
     radiative_width = constante * delta_emi**2 * oscs
@@ -748,6 +757,13 @@ def rates(initial, dielec, data=None, ensemble_average=False, detailed=False, *,
     y_axis = radiative_rate[:, np.newaxis] * nemo.tools.gauss(
         x_axis, delta_emi[:, np.newaxis], l_total[:, np.newaxis]
     )
+    if ground is not None:
+        x_axis, density, gap, sigma_fc = vibronic.optical_band(
+            ground, alphast2, alphaopt2, kbt, emission=True)
+        y_axis = constante / HBAR_EV * strength[:, None] * x_axis**3 * density
+        radiative_rate = np.array([trapezoid(y_axis[0], x_axis)])
+        radiative_width = radiative_rate*HBAR_EV
+        delta_emi, l_total = np.array([gap]), np.array([sigma_fc])
     number_geoms = y_axis.shape[0]
     mean_y, error = rate_and_uncertainty(y_axis)
     emi_rate, emi_error = rate_and_uncertainty(radiative_rate)
@@ -809,6 +825,26 @@ def rates(initial, dielec, data=None, ensemble_average=False, detailed=False, *,
     y_axis = (
         (2 * np.pi / HBAR_EV) * (socs_complete**2) * nemo.tools.gauss(delta, 0, sigma)
     )
+    for target, pair in pairs.items():
+        if target == "S0":
+            if spin != "t":
+                continue
+            column = 0
+        else:
+            # Vacuum root identity follows the same permutation as its SOC.
+            column = int(np.flatnonzero(target_order[0] == int(target[1:])-1)[0])
+            column += int(spin == "t")
+            socs_complete[0, column] = np.sqrt(pair["soc2"])
+        density0, delta[0, column], sigma[0, column] = vibronic.resonance(
+            pair, alphast2, alphaopt2, kbt)
+        y_axis[0, column] = 2*np.pi/HBAR_EV * socs_complete[0, column]**2 * density0
+    if ground is not None and "ic" in ground:
+        density0, gap, broadening = vibronic.resonance(ground, alphast2, alphaopt2, kbt, "ic")
+        y_axis = np.column_stack((y_axis, [2*np.pi/HBAR_EV * density0]))
+        delta = np.column_stack((delta, [gap]))
+        sigma = np.column_stack((sigma, [broadening]))
+        socs_complete = np.column_stack((socs_complete, [np.sqrt(ground["ic"][0].real)]))
+        final.append("S0")
     if spin == "t":
         y_axis /= 3  # Average the spin-summed rate over the three initial sublevels.
     tau_D = (refractive_index**2 / eps)*1e-12
@@ -1000,6 +1036,10 @@ def absorption(initial, dielec, data=None, save=False, detailed=False, nstates=-
     vacuum_gap = engs if initial == "s0" else engs - base
     oscs = oscs * deltae_lambda / vacuum_gap
 
+    fc_pair = data.attrs.get("fc", {}).get("S1") if initial == "s0" else None
+    if fc_pair is not None:
+        fc_column = int(np.flatnonzero(np.argsort(deltae_lambda[0]) == 0)[0])
+        strength = data["osc_s1"].iloc[0]/data["e_s1"].iloc[0]
     # Sorting states by energy
     deltae_lambda, oscs, lambda_b, chis = sorting_parameters(
         deltae_lambda, oscs, lambda_b, chis
@@ -1008,11 +1048,21 @@ def absorption(initial, dielec, data=None, save=False, detailed=False, nstates=-
     x_axis = x_values(deltae_lambda, l_total)
     if nstates == -1:
         nstates = deltae_lambda.shape[1]
+    if fc_pair is not None and fc_column < nstates:
+        band, density, gap, broadening = vibronic.optical_band(fc_pair, alphast2, alphaopt2, kbt)
+        step = min(.01, band[1]-band[0])
+        x_axis = np.arange(min(band[0], x_axis.min()), max(band[-1], x_axis.max())+step, step)
     # Add extra dimension to DE and Ltotal to match x shape
     deltae_lambda, l_total, oscs, lambda_b = another_dimension(
         nstates, deltae_lambda, l_total, oscs, lambda_b
     )
     y_axis = constante * oscs * nemo.tools.gauss(x_axis, deltae_lambda, l_total)
+    if fc_pair is not None and fc_column < nstates:
+        y_axis[0, fc_column] = (constante*strength*x_axis *
+                                np.interp(x_axis, band, density, left=0, right=0))
+        deltae_lambda[0, fc_column, 0] = gap
+        l_total[0, fc_column, 0] = broadening
+        oscs[0, fc_column, 0] = strength*gap
     mean_y, _ = rate_and_uncertainty(y_axis)
     # Sum transitions before averaging to retain their covariance.
     _, sigma = rate_and_uncertainty(np.sum(y_axis, axis=1))
@@ -1047,7 +1097,7 @@ def absorption(initial, dielec, data=None, save=False, detailed=False, nstates=-
 class Ensemble(object):
     def __init__(self, file, name='', *, legacy_reorganization=False):
         self.legacy_reorganization = legacy_reorganization
-        data = pd.read_csv(file)
+        data = storage.read_lx(file)
         initial = data['ensemble'][0]
         self.data = data
         self.initial = initial
@@ -1069,6 +1119,12 @@ class Ensemble(object):
             emi = rates(self.initial, dielec, self.data, radiative_only=True)
             return self.emi2wavelength(emi) if wavelength else emi
         _, emi, breakdown = rates(self.initial, dielec, self.data, ensemble_average=False, detailed=True, legacy_reorganization=self.legacy_reorganization)
+        if "S0" in self.data.attrs.get("fc", {}):
+            # One geometry has one overall yield, hence no change of band shape.
+            peak = emi["Diffrate"].max()
+            if peak:
+                emi["Diffrate"] /= peak
+            return self.emi2wavelength(emi) if wavelength else emi
         #get column that contains "->"
         kr = breakdown.loc[:, breakdown.columns.str.contains("->")].iloc[:, 0].to_numpy()
         #get all columns that contain "~>" and sum them

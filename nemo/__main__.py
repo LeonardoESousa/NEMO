@@ -50,10 +50,11 @@ def interface(correction=None, legacy_reorganization=False):
         "\t8 - Perform tuning of long range corrected functional"
     )
     print("\t9 - Perform empirical tuning of a long range corrected functional")
+    print("\t10 - Generate Franck-Condon ensembles (absorption, emission, ISC, IC)")
     print('\n')
     nemo.tools.check_for_updates('nemophoto')
     operation = input()
-    if operation in ("5", "6", "7") and correction is None:
+    if operation in ("5", "6", "7", "10") and correction is None:
         correction = input("PCM correction (both or ss) [both]: ").strip().lower() or "both"
         while correction not in nemo.parser.PCM_CORRECTIONS:
             correction = input("Enter both or ss [both]: ").strip().lower() or "both"
@@ -149,6 +150,12 @@ def interface(correction=None, legacy_reorganization=False):
             else:    
                 print("Attempting Gaussian tuning")
                 lx.tools.omega_tuning()
+    elif operation == "10":
+        from nemo.fc import menu
+        try:
+            menu(correction)
+        except (ValueError, OSError, KeyError) as exc:
+            nemo.parser.fatal_error(f"FC calculation failed: {exc}")
     elif operation == "9":
         nemo.tools.empirical_omega()
     else:
