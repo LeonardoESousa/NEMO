@@ -36,6 +36,10 @@ Table of Contents
 
 ## What does this program do?
 
+On the `fc` branch, [option 10](FRANCK_CONDON.md) builds Franck–Condon spectra and
+rates from matched frequencies and NEMO single points. Its experimental default
+fits both directional relaxation energies and uses a zero-point-weighted rotation.
+
 1.  Photophysics with TD(A)-DFT/EOM-CCSD:
     - Calculates fluorescence and phosphorescence rates from an excited state.
     - Calculates ISC rates from a given singlet state to several triplet states and vice-versa.

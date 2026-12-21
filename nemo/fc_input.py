@@ -46,9 +46,13 @@ def _checkpoint(text):
     atoms = [ELEMENTS[int(i)] for i in array("Atomic numbers")]
     xyz = array("Current cartesian coordinates").reshape(-1, 3)*BOHR*1e10
     mass = array("Real atomic weights")
+    return _hessian(atoms, xyz, mass, array("Cartesian Force Constants"))
+
+
+def _hessian(atoms, xyz, mass, packed):
     root = np.repeat(np.sqrt(mass), 3)
     force = np.zeros((len(root), len(root)))
-    force[np.tril_indices(len(root))] = array("Cartesian Force Constants")
+    force[np.tril_indices(len(root))] = packed
     force += np.tril(force, -1).T
     force *= HA / (BOHR*1e10)**2 / np.outer(root, root)
     q = _basis(xyz, mass)
@@ -106,6 +110,19 @@ def _log(path, text):
     q = _basis(xyz, mass)
     if len(freq) != q.shape[1]:
         raise ValueError(f"{path}: expected {q.shape[1]} modes, found {len(freq)}")
+    if gaussian and "1\\1\\GINC-" in text:
+        archive = "".join(text.rsplit("1\\1\\GINC-", 1)[1].split()).split("\\\\")
+        if len(archive) > 5 and "NImag=" in archive[4]:
+            rows = [row.split(",") for row in archive[3].split("\\")[1:]]
+            packed = archive[5].split(",")
+            if len(packed) == 3*n*(3*n+1)//2 and [r[0] for r in rows] == atoms:
+                # The archive coordinates and force constants share the input
+                # frame, which can differ from Gaussian's standard orientation.
+                coords = np.array([r[-3:] for r in rows], float)
+                m = _hessian(atoms, coords, mass, np.array(packed, float))
+                if not np.allclose(m.energy/CM, freq, atol=.5, rtol=2e-5):
+                    raise ValueError(f"{path}: archive Hessian disagrees with printed frequencies")
+                return m
     a = np.column_stack(modes) * np.repeat(np.sqrt(mass), 3)[:, None]
     a /= np.linalg.norm(a, axis=0)
     u, s, vt = np.linalg.svd(q.T @ a)
@@ -140,9 +157,12 @@ def reference(text):
     pcm = re.search(r'^\s*solvent_method\s*=?\s*(pcm|smd|cosmo)', block, re.M | re.I)
     if pcm and not eom:
         raise ValueError("First job contains solvent. Supply an independent vacuum reference")
-    pattern = (r'(?:CCSD total energy|Total CCSD energy|CCSD energy)' if eom else
-               r'Total energy in the final basis set')
-    found = re.search(r'^\s*' + pattern + r'\s*[:=]\s*([-+\d.DEd]+)', block, re.M | re.I)
+    patterns = ([r'(?:CCSD total energy|Total CCSD energy|CCSD energy)'] if eom else
+                ['Total energy in the final basis set', 'Total energy'])
+    for pattern in patterns:
+        found = re.search(r'^\s*' + pattern + r'\s*[:=]\s*([-+\d.DEd]+)', block, re.M | re.I)
+        if found:
+            break
     if not found or (not eom and len(text.split("Have a nice day")) < 3):
         raise ValueError("Missing vacuum reference. Use a vacuum + PCM SP or supply a vacuum total in Hartree")
     total = float(found[1].upper().replace('D', 'E'))

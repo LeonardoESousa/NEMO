@@ -21,13 +21,53 @@ the existing single-geometry approximation. Do not interpret their sum as a
 fully vibronic total. A changed initial root under solvent reordering
 requires an identity check and the code stops in that case.
 
+## Choosing the transformation
+
+Option 10 and `fc.build` default to `model="zp"`. This experimental model uses
+the zero-point variance only to choose the rotation. The FC trace still uses
+the requested temperature. Select `cartesian` for the previous Cartesian polar
+transformation without SP fitting. To reproduce the previous grid set
+`dt=0.15` explicitly.
+
+For each pair A, B, the internal coordinates are all bond lengths in angstroms,
+bond angles and proper dihedrals in radians. Torsional differences wrap at
+±π. Let W be the derivative of these coordinates with respect to mass-weighted
+normal coordinates. The initial map is J = pinv(W_B) W_A. An orthogonal R
+minimizes the expected harmonic energy of the forward and reverse mapping
+errors with zero-point fluctuations. For vibrational quanta h_i and g_j in eV,
+the objective sums the following over all mode pairs, without frequency blocks.
+
+```text
+g_j²/(4 h_i) (R_ji - J_ji)² + h_i²/(4 g_j) (R_ji - (J⁻¹)_ij)²
+```
+
+A single shift K gives Q_B = R Q_A + K and the reciprocal shift −RᵀK.
+The fit uses the SP energies E_A(B) − E_A(A) and E_B(A) − E_B(B), excluding
+ZPE and dielectric shifts. It minimizes changes to the internal-coordinate
+displacements in harmonic energy coordinates subject to both constraints.
+Check that each SP includes both relevant roots. Incompatible relaxation
+energies, changed connectivity, linear angles or a deficient map can prevent
+a fit. Review the inputs before deliberately choosing the Cartesian model.
+
+The files record the model, both directional relaxations (`lambda_initial`
+and `lambda_final`), the rotation objective (`mapping_cost_eV`) and the mean
+thermal change in potential energy due to curvature (`curvature_eV`).
+A warning flags curvature larger in magnitude than the final relaxation.
+This is a diagnostic only. Exact SP fits at the minima do not guarantee
+accurate off-minimum gaps, especially for floppy molecules. For 6b conformer 2,
+the 298 K T1 to S1 curvature contribution is about 1.18 eV, much larger than
+the 0.354 eV final relaxation. Treat its reverse ISC as a model sensitivity test.
+
 ## Frequency inputs
 
 Prefer Gaussian 16 `.fchk` with Cartesian force constants and real atomic
 weights. Use `formchk input.chk output.fchk` or supply `.chk` when Gaussian's
 `formchk` is on PATH. The reader diagonalizes the mass-weighted Hessian after
-projecting out translations and rotations. Gaussian logs (prefer HPModes)
-and Q-Chem logs with Cartesian modes are accepted. Use one complete harmonic
+projecting out translations and rotations. For Gaussian logs the reader first looks for
+a complete frequency archive with Cartesian force constants. It uses the
+matching archive coordinates and checks the frequencies against the printed
+values. Otherwise it uses the displacement table, preferring HPModes.
+Q-Chem logs use printed Cartesian modes. Use one complete harmonic
 analysis per file. Printed displacements have limited precision. They are
 mass weighted, projected and orthogonalized. Check isotope masses when logs
 lack printed masses, as the fallback uses standard weights. Imaginary or
@@ -71,13 +111,18 @@ The default temperature is 300 K. Regenerate for each temperature.
 The adjustable residual Gaussian sigma (default 0.015 eV) enters in quadrature
 with the solvent width. It is an assumed linewidth, not an uncertainty.
 Check sensitivity to that choice, especially for gas-phase rates.
-The time step defaults to 0.15 fs. The grid extends to eight residual damping
+The time step defaults to 0.10 fs. The grid extends to eight residual damping
 times. Halve the step to check aliasing and convergence, especially for
 large displacements. The code reports a warning and zero for resonance
 integrals below 1e-12 of the absolute-integrand scale. Such rates are unresolved.
 Single-row statistical errors of zero do not measure model accuracy.
-Residual broadening can affect detailed balance. Benchmark both directions
-before interpreting small rates. Dense matrix operations scale cubically
+For new zp S1/T1 pairs the residual Gaussian acts as a thermal bath.
+Its centroid shifts by +sigma²/(2 kBT) in both directions (`balance_shift`
+in eV). This preserves the thermal forward/reverse ratio with the triplet
+spin factor and vibrational partition functions. A finite width still affects
+the absolute rates. Optical bands, ground-state channels, Cartesian calculations
+and previously generated LX files retain symmetric residual broadening.
+Use this branch in the viewer as well so that the new centroid is applied. Dense matrix operations scale cubically
 with the number of modes at each time point.
 
 ```python

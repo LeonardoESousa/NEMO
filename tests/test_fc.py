@@ -3,7 +3,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from scipy.integrate import trapezoid
-from nemo import fc, fc_input, analysis, vibronic as vib
+from nemo import fc, fc_fit, fc_input, analysis, vibronic as vib
 
 
 def test_displaced_and_thermal_derivative():
@@ -58,11 +58,8 @@ def molecular_data(state):
                               soc_t1_s1=.00012, soc_t2_s1=.0002)])
 
 
-def test_legacy_and_nemoview(tmp_path, monkeypatch):
-    legacy = molecular_data("S1")
-    buf = io.BytesIO(legacy.to_csv(index=False).encode())
-    old = analysis.Ensemble(buf)
-    assert old.data.attrs == {}
+@pytest.mark.parametrize("model", ["cartesian", "zp"])
+def test_legacy_and_nemoview(tmp_path, monkeypatch, model):
     inputs = {}
     for state, r in zip(["S0", "S1", "T1"], [.74, .89, .85]):
         sp = tmp_path / (state+".out")
@@ -89,10 +86,39 @@ Have a nice day
  2 1 0 0 -.71
 """)
         inputs[state] = freq, sp
-    monkeypatch.setattr(analysis, "gather_data", lambda s, **kw: molecular_data(s))
+    # Equal-curvature oscillators. Each excited surface has a minimum at
+    # its own geometry and a positive relaxation in both directions.
+    wells = {"S0": 0., "S1": .5, "T1": .35}
+
+    def electronic(s, **kw):
+        row = molecular_data(s)
+        if model == "zp":
+            for state, offset in [("S1", 2.1), ("T1", 2.)]:
+                relaxation = .03 if s != "S0" else wells[state]
+                row["e_"+state.lower()] = (offset - wells[s]
+                    + (0. if state == s else relaxation))
+        return row
+
+    refs = {s: -1.2 + e/fc_input.HA for s, e in wells.items()} if model == "zp" else None
+    monkeypatch.setattr(analysis, "gather_data", electronic)
     with pytest.warns(UserWarning):
-        paths = fc.build(inputs, directory=tmp_path, dt=.2, width=.03)
+        paths = fc.build(inputs, directory=tmp_path, dt=.2, width=.03, model=model, references=refs)
     s0, s, t = [analysis.Ensemble(io.BytesIO(p.read_bytes()), name='test') for p in paths.values()]
+    forward = s.data.attrs["fc"]["T1"]
+    reverse = t.data.attrs["fc"]["S1"]
+    assert forward["model"] == model
+    if model == "zp":
+        assert forward["lambda_final"] == pytest.approx(.03)
+        assert s.data.attrs["fc"]["S0"]["lambda_final"] == pytest.approx(.5)
+        assert forward["e00"] == pytest.approx(-.1)
+        kbt = s.data.kbT[0]
+        for static, optical in [(0., 0.), (.5, .32)]:
+            kf = vib.resonance(forward, static, optical, kbt)[0]
+            kr = vib.resonance(reverse, static, optical, kbt)[0]
+            assert kr/kf == pytest.approx(np.exp(
+                (forward["e00"] - static*forward["slope"])/kbt), rel=1e-7)
+    else:
+        assert "balance_shift" not in forward
     solvent = (3, 1.4)
     absorb, _ = s0.complete_abs(solvent)
     assert absorb.Total.max() > 0
@@ -108,6 +134,8 @@ Have a nice day
         assert ensemble.emission(solvent, wavelength=True).Energy.is_monotonic_decreasing
     assert "S1~>S0" in s.rate(solvent).Transition.values
     assert s.rate(solvent).iloc[-1, 1] > 0
+    old = analysis.Ensemble(io.BytesIO(electronic("S1").to_csv(index=False).encode()))
+    assert old.data.attrs == {}
     assert s.rate(solvent).iloc[2, 1] == pytest.approx(old.rate(solvent).iloc[2, 1])
     assert not np.isclose(s.rate((1,1)).iloc[1, 1], s.rate(solvent).iloc[1, 1])
 
@@ -147,8 +175,13 @@ Cartesian Force Constants R N= 21
 def test_repository_logs():
     from pathlib import Path
     root = Path(__file__).parent / "tddft"
-    with pytest.warns(UserWarning):
+    # This Gaussian fixture has an archive Hessian. Rounded modes
+    # should never reach the fallback projection.
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
         m = fc_input.read_minimum(root / "freqs1.log")
+    np.testing.assert_allclose(m.modes.T @ m.modes, np.eye(48), atol=1e-12)
     assert len(m.energy) == 48
     sp = root / "Geometries" / "Geometry-1-.log"
     text = sp.read_text()
@@ -166,7 +199,7 @@ def test_repository_logs():
 def test_menu(monkeypatch):
     from nemo import __main__ as cli
     monkeypatch.setattr(cli.nemo.tools, "check_for_updates", lambda *_: None)
-    replies = iter(["10", "both", "0.fchk", "a", "1.log", "b", "", "none", "", "", "", ""])
+    replies = iter(["10", "both", "0.fchk", "a", "1.log", "b", "", "none", "", "", "", "", ""])
     monkeypatch.setattr("builtins.input", lambda *args: next(replies))
     monkeypatch.setattr(fc, "reference", lambda _: -100.)
     monkeypatch.setattr(fc.Path, "read_text", lambda *_: "")
@@ -174,7 +207,8 @@ def test_menu(monkeypatch):
     monkeypatch.setattr(fc, "build", lambda *args, **kw: calls.append((args, kw)))
     cli.interface()
     assert calls[0][0] == ({"S0": ("0.fchk", "a"), "S1": ("1.log", "b")},
-                           300., .015, .15, "both", None)
+                           300., .015, .10, "both", None)
+    assert calls[0][1]["model"] == "zp"
 
 
 def test_eom_pcm_reference():
@@ -216,3 +250,69 @@ def test_unresolved_tails():
     assert value == 0.
     pair['e00'] = 0.
     assert vib.resonance(pair, 0., 0., .026)[0] == pytest.approx(1/(.03*np.sqrt(2*np.pi)))
+
+
+def test_short_qchem_reference():
+    text = " Total energy = -234.5\nHave a nice day\nHave a nice day"
+    assert fc_input.reference(text) == pytest.approx(-234.5 * fc_input.HA)
+    with pytest.raises(ValueError, match="vacuum"):
+        fc_input.reference(text.split("Have")[0])
+
+
+def test_reciprocal_rotation_and_relaxations():
+    h, g = np.array([.01, .10, .18]), np.array([.012, .08, .20])
+    j = np.array([[.9, .1, -.02], [-.3, .97, .04], [.01, .02, 1.1]])
+    r, cost = fc_fit.rotation(h, g, j)
+    np.testing.assert_allclose(r.T @ r, np.eye(3), atol=1e-12)
+    reverse, reverse_cost = fc_fit.rotation(g, h, np.linalg.inv(j))
+    np.testing.assert_allclose(reverse, r.T, atol=1e-6)
+    assert cost == pytest.approx(reverse_cost)
+    perm = [2, 0, 1]
+    other, _ = fc_fit.rotation(h, g[perm], j[perm])
+    np.testing.assert_allclose(other, r[perm], atol=1e-8)
+    kb = np.array([.03, .04, -.01])
+    k = fc_fit.displacement(h, g, r, np.linalg.solve(j, kb), kb, .24, .26)
+    np.testing.assert_allclose(.5*np.linalg.norm(g*k*vib.SCALE)**2, .26)
+    np.testing.assert_allclose(.5*np.linalg.norm(h*(-r.T@k)*vib.SCALE)**2, .24)
+    with pytest.raises(ValueError, match="Incompatible"):
+        fc_fit.displacement(h, h, np.eye(3), kb, kb, .1, .2)
+    with pytest.raises(ValueError, match="Negative"):
+        fc_fit.displacement(h, g, r, kb, kb, -.1, .2)
+
+
+def test_torsion_wrap_and_no_torsions():
+    graph = np.diag(np.ones(3), 1)
+    _, diff = fc_fit._coordinates(graph + graph.T)
+    wrapped = diff(np.array([4., np.pi-.01]), np.array([0., -np.pi+.01]))
+    np.testing.assert_allclose(wrapped, [4., -.02])
+    _, diff = fc_fit._coordinates(np.array([[0, 1], [1, 0]]))
+    np.testing.assert_allclose(diff(np.array([5.]), np.array([1.])), [4.])
+
+
+def test_internal_map_invariant_to_rigid_motion():
+    from pathlib import Path
+    a = fc_input.read_minimum(Path(__file__).parent / "tddft" / "freqs1.log")
+    r = np.array([[0., -1., 0.], [1., 0., 0.], [0., 0., 1.]])
+    modes = (a.modes.T.reshape(-1, 3) @ r).reshape(len(a.energy), -1).T
+    b = fc_input.Minimum(a.atoms, a.xyz @ r + 2, a.mass, a.energy, modes)
+    j, k, cost = fc_fit.transform(a, b, 0., 0.)
+    np.testing.assert_allclose(j, np.eye(len(a.energy)), atol=1e-8)
+    np.testing.assert_array_equal(k, np.zeros_like(a.energy))
+    assert cost < 1e-12
+
+
+def test_balance_shift_includes_thermal_vibrational_partition():
+    # Unequal frequencies give a nonzero vibrational entropy term.
+    h, g = np.array([.035, .105]), np.array([.022, .145])
+    j = np.array([[.8, .6], [-.6, .8]])
+    k = np.array([.05, -.03])
+    kbt, width, dt = .026, .012, .15
+    time = np.arange(3300)*dt
+    forward = vib.correlation(h, g, j, k, kbt, time)[0]
+    reverse = vib.correlation(g, h, j.T, -j.T @ k, kbt, time)[0]
+    params = dict(slope=0., chi=.08, dt=dt, width=width,
+                  balance_shift=width**2/(2*kbt))
+    kf = vib.resonance(dict(params, e00=-.12, corr=forward), .5, .3, kbt)[0]
+    kr = vib.resonance(dict(params, e00=.12, corr=reverse), .5, .3, kbt)[0]
+    partition = np.prod(np.expm1(-g/kbt)/np.expm1(-h/kbt))
+    assert kr/kf == pytest.approx(partition*np.exp(-.12/kbt), rel=1e-8)

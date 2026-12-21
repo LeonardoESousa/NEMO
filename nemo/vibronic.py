@@ -133,7 +133,7 @@ def profile(pair, static, optical, kbt, key="corr"):
     if optical > static + 1e-14:
         raise ValueError("FC solvent requires epsilon >= n**2")
     reorg = pair["chi"] * max(static-optical, 0)
-    offset = pair["e00"] - static*pair["slope"] + reorg
+    offset = pair["e00"] - static*pair["slope"] + reorg + pair.get("balance_shift", 0.)
     sigma = np.sqrt(pair["width"]**2 + 2*kbt*reorg)
     x, y = density(pair, pair[key], sigma)
     return x + offset, y, offset, sigma

@@ -1,8 +1,9 @@
 """Option 10: generate self-contained FC ensembles at one temperature."""
 from pathlib import Path
 import re
+import warnings
 import numpy as np
-from . import analysis, storage, vibronic as vib
+from . import analysis, fc_fit, storage, vibronic as vib
 from .fc_input import HA, read_minimum, reference, sp_rotation, derivative_from_sp
 
 
@@ -12,11 +13,18 @@ def endpoint(frame, state):
     return row['gamma_'+suffix] + row.get('chi_'+suffix, 0.)
 
 
+def _energy(frames, totals, state, geometry):
+    """Vacuum electronic energy at a given minimum, excluding ZPE."""
+    row = frames[geometry].iloc[0]
+    excitation = 0. if state == "S0" else row["e_"+state.lower()]
+    return totals[geometry] + excitation
+
+
 def pair_data(a, b, frames, minima, totals, dt, width):
     """Signed vacuum E00 and difference in equilibrium solvation coefficients."""
     x = frames[a].iloc[0]
     y = frames[b].iloc[0]
-    gap = (totals[b] - totals[a] + y.get('e_'+b.lower(), 0.) - x.get('e_'+a.lower(), 0.)
+    gap = (_energy(frames, totals, b, b) - _energy(frames, totals, a, a)
            + .5*(minima[b].energy.sum()-minima[a].energy.sum()))
     pair = dict(e00=gap, slope=endpoint(frames[b], b)-endpoint(frames[a], a),
                 dt=dt, width=width)
@@ -36,9 +44,16 @@ def pair_data(a, b, frames, minima, totals, dt, width):
     return pair
 
 
-def build(inputs, temperature=300., width=.015, dt=.15, correction="both",
-          nac="auto", directory=".", prefix="FC", references=None):
-    """inputs maps S0, S1 and/or T1 to (frequency, SP). width is residual sigma in eV."""
+def build(inputs, temperature=300., width=.015, dt=.10, correction="both",
+          nac="auto", directory=".", prefix="FC", references=None, *, model="zp"):
+    """Generate LX files from a mapping of state to (frequency, SP).
+
+    Width is residual sigma in eV and dt is in fs. Model 'zp' fits both SP
+    relaxations using zero-point-weighted internal coordinates. Select
+    'cartesian' for the original Cartesian harmonic transformation.
+    """
+    if model not in ("zp", "cartesian"):
+        raise ValueError("Choose zp or cartesian for the FC model")
     if len(inputs) < 2 or not set(inputs) <= {"S0", "S1", "T1"}:
         raise ValueError("Supply at least two of S0, S1 and T1")
     if not all(np.isfinite(v) and v > 0 for v in (temperature, width, dt)):
@@ -89,7 +104,22 @@ def build(inputs, temperature=300., width=.015, dt=.15, correction="both",
         base = pair_data(a, b, frames, minima, totals, dt, width)
         if abs(base["e00"]) > np.pi*vib.HB/dt:
             raise ValueError("0-0 energy exceeds Fourier grid. Check references or reduce dt")
-        j, k = vib.transform(minima[a], minima[b])
+        base["model"] = model
+        if model == "zp":
+            la = _energy(frames, totals, a, b) - _energy(frames, totals, a, a)
+            lb = _energy(frames, totals, b, a) - _energy(frames, totals, b, b)
+            try:
+                j, k, cost = fc_fit.transform(minima[a], minima[b], la, lb)
+            except (ValueError, np.linalg.LinAlgError) as exc:
+                raise ValueError(f"{a}/{b} FC fit failed: {exc}") from exc
+            base["mapping_cost_eV"] = cost
+            print(f"{a}/{b} SP relaxations on {a}, {b} = {la:.6f}, {lb:.6f} eV")
+            if (a, b) == ("S1", "T1"):
+                # Give the residual Gaussian the centroid required by
+                # thermal detailed balance, just like the solvent kernel.
+                base["balance_shift"] = width**2/(2*kbt)
+        else:
+            j, k = vib.transform(minima[a], minima[b])
         for i, f in [(a, b), (b, a)]:
             if (i, f) == ('S0', 'T1'):
                 continue
@@ -98,6 +128,17 @@ def build(inputs, temperature=300., width=.015, dt=.15, correction="both",
             if i == b:
                 pair.update(e00=-base["e00"], slope=-base["slope"])
                 j, k = j.T, -j.T @ k
+            if model == "zp":
+                pair["lambda_initial"], pair["lambda_final"] = (
+                    (la, lb) if i == a else (lb, la))
+                h, g = minima[i].energy, minima[f].energy
+                variance = 1/np.tanh(h/(2*kbt))/h
+                curvature = .25*((j**2 @ variance) @ (g**2) - variance @ (h**2))
+                pair["curvature_eV"] = curvature
+                print(f"{i} to {f} mean curvature contribution = {curvature:.6f} eV")
+                if abs(curvature) > max(1e-10, pair["lambda_final"]):
+                    warnings.warn(f"{i} to {f}: curvature exceeds SP relaxation. "
+                                  "Validate soft modes and electronic state character.")
             fc, ic = vib.correlation(minima[i].energy, minima[f].energy, j, k, kbt, times,
                                      derivative if (i, f) == ('S1', 'S0') else None)
             pair["corr"] = fc
@@ -132,9 +173,11 @@ def menu(correction):
         nac = input("IC: S1 SP ETF [auto], vector file in bohr^-1, or none: ").strip() or "auto"
         if nac.lower() == 'none':
             nac = None
+    model = input("FC model [zp] (SP-constrained internal coordinates) "
+                  "or cartesian: ").strip().lower() or "zp"
     temperature = float(input("Temperature in K [300]: ") or 300)
     width = float(input("Residual Gaussian sigma in eV [0.015]: ") or .015)
-    dt = float(input("Time step in fs [0.15]: ") or .15)
+    dt = float(input("Time step in fs [0.10]: ") or .10)
     prefix = input("File prefix [FC]: ").strip() or "FC"
     return build(inputs, temperature, width, dt, correction, nac, prefix=prefix,
-                 references=references)
+                 references=references, model=model)
