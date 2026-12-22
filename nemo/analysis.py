@@ -126,10 +126,12 @@ def get_osc_phosph(files, singlets, triplets, n_state, phosph_osc):
 
 
 ##GETS ALL RELEVANT INFORMATION FROM LOG FILES###########################################
-def analysis(files, n_state, get_energies, dipole_rows=None):
+def analysis(files, n_state, get_energies, dipole_rows=None, matches=None):
     numbers = []
     for idx, file in enumerate(files, start=1):
         parsed = get_energies("Geometries/" + file)
+        if matches is not None and isinstance(parsed[-1], dict) and parsed[-1]["two_calculations"]:
+            matches.append(parsed[-1])
         if dipole_rows is not None:
             dipole_rows.append(tuple(v[:n_state] for v in parsed[8:10]))
         (
@@ -262,8 +264,9 @@ def _build_gather_dataframe(initial, files, total_states, calculation_type, eps_
     alphast1 = nemo.tools.get_alpha(eps_i)
     parse_energies = get_energies[calculation_type]
     dipole_rows = []
+    matches = []
     if calculation_type == "tddft":
-        parse_energies = partial(parse_energies, correction=correction, return_dipoles=True)
+        parse_energies = partial(parse_energies, correction=correction, return_dipoles=True, return_matching=True)
     else:
         parse_energies = partial(parse_energies, return_dipoles=True)
     (
@@ -276,7 +279,7 @@ def _build_gather_dataframe(initial, files, total_states, calculation_type, eps_
         ground_pol,
         y_s,
         y_t,
-    ) = analysis(files, total_states, parse_energies, dipole_rows)
+    ) = analysis(files, total_states, parse_energies, dipole_rows, matches)
 
     if calculation_type == "tddft":
         ss_s = ss_s / alphaopt1
@@ -373,6 +376,15 @@ def _build_gather_dataframe(initial, files, total_states, calculation_type, eps_
             pass
 
     columns = {}
+    if matches and len(matches) == len(files):
+        # Record vacuum-root diagnostics before solvent-dependent reordering.
+        for spin, energies in (("s", singlets), ("t", triplets)):
+            for idx in range(energies.shape[1]):
+                key = f"match_{spin}{idx+1}"
+                columns[key] = [row[spin]["assignment_scores"][idx] for row in matches]
+                formats[key] = "{:.8f}"
+        columns["pcm_correction"] = [correction] * len(files)
+        formats["pcm_correction"] = "{:s}"
     for nspin, spin in enumerate("st"):
         values = np.stack([row[nspin] for row in dipole_rows])
         for i in range(values.shape[1]):
@@ -768,6 +780,12 @@ def rates(initial, dielec, data=None, ensemble_average=False, detailed=False, *,
     emi.error = emi_error
 
     if radiative_only:
+        if detailed:
+            return emi, pd.DataFrame({
+                "Geometry": data["geometry"].to_numpy(dtype=int),
+                "chi_" + initial: chi_i, "eng": delta_emi, "sigma": l_total,
+                initial.upper() + "->S0": radiative_rate,
+            })
         return emi
 
     # Checks number of logs
@@ -1048,6 +1066,9 @@ class Ensemble(object):
     def __init__(self, file, name='', *, legacy_reorganization=False):
         self.legacy_reorganization = legacy_reorganization
         data = pd.read_csv(file)
+        if "gp" in data and "gamma_s0" not in data:
+            raise ValueError("NEMO 1.x ensembles require NEMO 1.x. Rebuild with option 7 "
+                             "from compatible logs for NEMO 2.x.")
         initial = data['ensemble'][0]
         self.data = data
         self.initial = initial

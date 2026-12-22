@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 
 from nemo.analysis import Ensemble
+from nemo.kinetics import kinetics, relaxation_yields
 
 
 STATE_PATTERN = re.compile(r"([ST])(\d+)", re.IGNORECASE)
@@ -32,12 +33,15 @@ def _transition_states(transition):
 
 def _default_state_limits(transitions):
     highest = {"S": 0, "T": 0}
+    sources = highest.copy()
     for transition in transitions:
+        source = _transition_initial(transition)
+        sources[source[0]] = max(sources[source[0]], int(source[1:]))
         for spin, number in _transition_states(transition):
             highest[spin] = max(highest[spin], number)
 
     return tuple(
-        highest[spin] - 2 if highest[spin] > 2 else highest[spin]
+        max(sources[spin], highest[spin] - 2 if highest[spin] > 2 else highest[spin])
         for spin in ("S", "T")
     )
 
@@ -104,14 +108,16 @@ def compile_rates(dielec, ensembles, ensemble_average=False, states=None):
     """Stack and filter rate tables from Ensemble objects."""
     total_rates = None
     for ensemble in ensembles:
-        rates = ensemble.rate(dielec, ensemble_average=ensemble_average)
+        if ensemble.initial == "S0":
+            continue
+        rates = ensemble.rate(dielec, ensemble_average=ensemble_average).copy()
         if total_rates is None:
             total_rates = rates
         else:
             total_rates = pd.concat([total_rates, rates], axis=0, ignore_index=True)
 
     if total_rates is None:
-        raise ValueError("At least one Ensemble object is required.")
+        raise ValueError("At least one excited-state Ensemble object is required.")
 
     total_rates.rename(columns=lambda column: column.split("(")[0], inplace=True)
 
@@ -135,151 +141,13 @@ def compile_rates(dielec, ensembles, ensemble_average=False, states=None):
     _recompute_transition_probabilities(total_rates)
     total_rates.sort_values(by="Transition", inplace=True)
     total_rates.reset_index(drop=True, inplace=True)
+    total_rates.attrs["state_limits"] = limits
     return total_rates
 
 
 def compute_corrected_yields(df, initial_state="S1"):
-    """Correct final yields using an absorbing Markov chain."""
-    out = df.copy()
-    initial_state = str(initial_state).upper()
-    absorbing = "S0"
-
-    if out.empty:
-        return out
-
-    if "Transition" not in out or "Rate" not in out:
-        raise ValueError("df must contain 'Transition' and 'Rate' columns.")
-
-    # Parse transitions
-    parsed = out["Transition"].str.extract(r"^(.+?)(->|~>)(.+)$")
-    if parsed.isna().any(axis=None):
-        invalid = out.loc[parsed.isna().any(axis=1), "Transition"].to_list()
-        raise ValueError(f"Could not parse transitions: {invalid}")
-    out["_from"] = parsed[0].str.strip().str.upper()
-    out["_to"] = parsed[2].str.strip().str.upper()
-
-    # ------------------------------------------------------------------
-    # Add virtual relaxation channels for states with no outgoing rates
-    # ------------------------------------------------------------------
-
-    all_states = set(out["_from"]).union(out["_to"])
-    all_states.discard(absorbing)
-
-    states_with_outgoing = set(out["_from"])
-
-    def lower_state(state):
-        m = re.match(r"^([ST])(\d+)$", state)
-        if not m:
-            return None
-
-        spin, n = m.group(1), int(m.group(2))
-
-        if spin == "S":
-            if n == 0:
-                return None
-            return f"S{n-1}"
-
-        if spin == "T":
-            if n == 1:
-                return "S0"
-            return f"T{n-1}"
-
-    virtual_rows = []
-
-    for state in all_states:
-        if state not in states_with_outgoing:
-            target = lower_state(state)
-
-            if target is None:
-                continue
-
-            kind = "~>" if (state.startswith("T") and target == "S0") else "->"
-
-            row = {c: np.nan for c in out.columns}
-            row["Transition"] = f"{state}{kind}{target}"
-            row["Rate"] = np.inf
-            row["_from"] = state
-            row["_to"] = target
-
-            virtual_rows.append(row)
-
-    if virtual_rows:
-        out = pd.concat([out, pd.DataFrame(virtual_rows)], ignore_index=True)
-
-    # ------------------------------------------------------------------
-    # Recompute local yields (Prob)
-    # ------------------------------------------------------------------
-
-    probs = np.zeros(len(out))
-
-    for state, grp in out.groupby("_from"):
-        rates = grp["Rate"].to_numpy(dtype=float)
-
-        if np.isinf(rates).any():
-            p = np.isinf(rates).astype(float)
-            p /= p.sum()
-        else:
-            rate_sum = rates.sum()
-            if rate_sum == 0:
-                p = np.zeros(len(rates))
-            else:
-                p = rates / rate_sum
-
-        probs[grp.index] = p
-
-    out["Prob"] = probs
-
-    # ------------------------------------------------------------------
-    # Build transient-state Markov matrix
-    # ------------------------------------------------------------------
-
-    transient = sorted(set(out["_from"]) - {absorbing})
-    idx = {s: i for i, s in enumerate(transient)}
-    if initial_state not in idx:
-        raise ValueError(f"Initial state '{initial_state}' is not present in rates.")
-
-    Q = np.zeros((len(transient), len(transient)))
-
-    for _, row in out.iterrows():
-        i = row["_from"]
-        j = row["_to"]
-
-        if i in idx and j in idx:
-            Q[idx[i], idx[j]] += row["Prob"]
-
-    try:
-        N = np.linalg.inv(np.eye(len(Q)) - Q)
-    except np.linalg.LinAlgError as exc:
-        raise ValueError(
-            "Yield correction requires every reachable state to eventually reach "
-            f"{absorbing}."
-        ) from exc
-
-    # ------------------------------------------------------------------
-    # Compute final yields for channels ending in S0
-    # ------------------------------------------------------------------
-
-    x = idx[initial_state]
-
-    final_yield = np.full(len(out), np.nan)
-
-    for r, row in out.iterrows():
-        if row["_to"] == absorbing:
-            final_yield[r] = N[x, idx[row["_from"]]] * row["Prob"]
-
-    # Replace Prob by corrected yields where applicable
-    mask = ~np.isnan(final_yield)
-    out.loc[mask, "Prob"] = final_yield[mask]
-
-    # Remove helper columns and virtual rows
-    out = out[out["Rate"] != np.inf].copy()
-
-    out.drop(columns=["_from", "_to"], inplace=True)
-
-    # multiply by 100 to get percentages
-    out["Prob"] *= 100
-
-    return out.reset_index(drop=True)
+    """Compatibility wrapper for the explicit, population-dependent calculation."""
+    return relaxation_yields(df, initial_state)
 
 
 class Molecule:
@@ -288,6 +156,7 @@ class Molecule:
     def __init__(self, *ensemble_files, name="", legacy_reorganization=False):
         if (
             len(ensemble_files) == 1
+            and not hasattr(ensemble_files[0], "read")
             and isinstance(ensemble_files[0], Iterable)
             and not isinstance(ensemble_files[0], (str, bytes, os.PathLike))
         ):
@@ -323,23 +192,22 @@ class Molecule:
                 f"State '{state}' is not available. Available states: {available}."
             ) from exc
 
-    def rates(
-        self,
-        dielec,
-        ensemble_average=False,
-        states=None,
-        initial_state="S1",
-    ):
-        rates = compile_rates(
-            dielec,
-            self.ensembles.values(),
-            ensemble_average=ensemble_average,
-            states=states,
-        )
-        return compute_corrected_yields(
-            rates,
-            initial_state=initial_state,
-        )
+    def rates(self, dielec, ensemble_average=False, states=None):
+        """Rates and local branching percentages for each retained source.
+
+        Prob = 100 k_ij / sum_j k_ij. Transfer rates compete locally but
+        subsequent population transfer and recycling belong to kinetics().
+        Default limits reserve two buffer roots per spin where possible,
+        always retaining uploaded sources. Override with states=(max_s, max_t).
+        """
+        return compile_rates(dielec, self.ensembles.values(), ensemble_average, states)
+
+    def kinetics(self, dielec, initial_state, *, ensemble_average=False, states=None,
+                 log_start=-12, log_end=1, points=260):
+        """Populations (%) and PL (1/s). See attrs for integrated channel yields."""
+        table = self.rates(dielec, ensemble_average, states)
+        return kinetics(table, self._normalize_state(initial_state),
+                        log_start, log_end, points)
 
     def rate(self, state, dielec, ensemble_average=False):
         return self.ensemble(state).rate(

@@ -126,3 +126,39 @@ resubmits. Failed jobs and their logs are not automatically retried.
 
 
 For better visualization of results, consider using  [**NEMOview**](https://github.com/LeonardoESousa/nemoview). 
+
+## 2.1 rates and time-dependent emission
+
+Use 2.x CSV ensembles. Rebuild 1.x ensembles from compatible electronic
+logs or use the generating 1.x version. New paired TDDFT files record
+the PCM correction and vacuum-root assignment scores in match_s1, etc.
+
+```python
+from nemo.nemo import Molecule
+
+mol = Molecule("Ensemble_S1_.lx", "Ensemble_T1_.lx")
+solvent = (2.38, 1.496)
+rates = mol.rates(solvent)
+pop = mol.kinetics(solvent, initial_state="S1")
+print(pop.attrs["channel_yields_percent"])
+print(pop.attrs["unresolved_yields_percent"])
+```
+
+Molecule.rates returns local rates in inverse seconds. Prob is the local
+branching percentage for each transition among retained channels from
+its own source. The initial_state argument has moved to kinetics. ISC and
+reverse ISC compete as outgoing rates. Only kinetics follows their subsequent
+fate. By default, each spin with more than two roots reserves two upper
+roots for matching and retains at least the highest uploaded source.
+Pass states=(5, 5) to both calls to override the cutoffs. Ensemble.rate
+continues to expose the individual source's untrimmed rate table.
+
+Kinetics uses log-spaced time in seconds, populations in percent, and PL
+in photons per second per initial excitation. Integrated yields include
+recycling. A missing excited-state destination relaxes instantly through
+any missing ranks to the nearest lower available state of its own spin.
+Without such a state its population stays unresolved. No additional decay
+to S0 is inferred. Inspect pop.attrs["relaxation_targets"] for these routes.
+For early 2.x ensembles missing dipole changes, explicitly choose
+legacy_reorganization=True on Molecule to use final-state-only solvent
+reorganization. This does not restore all historical equations.
