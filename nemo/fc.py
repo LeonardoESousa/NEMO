@@ -3,7 +3,7 @@ from pathlib import Path
 import re
 import warnings
 import numpy as np
-from . import analysis, fc_fit, storage, vibronic as vib
+from . import analysis, fc_fit, ht as herzberg, storage, vibronic as vib
 from .fc_input import HA, read_minimum, reference, sp_rotation, derivative_from_sp
 
 
@@ -45,12 +45,13 @@ def pair_data(a, b, frames, minima, totals, dt, width):
 
 
 def build(inputs, temperature=300., width=.015, dt=.10, correction="both",
-          nac="auto", directory=".", prefix="FC", references=None, *, model="zp"):
+          nac="auto", directory=".", prefix="FC", references=None, *, model="zp", ht=False):
     """Generate LX files from a mapping of state to (frequency, SP).
 
     Width is residual sigma in eV and dt is in fs. Model 'zp' fits both SP
     relaxations using zero-point-weighted internal coordinates. Select
     'cartesian' for the original Cartesian harmonic transformation.
+    ht=True adds experimental TDA sum-over-states linear operators.
     """
     if model not in ("zp", "cartesian"):
         raise ValueError("Choose zp or cartesian for the FC model")
@@ -66,6 +67,7 @@ def build(inputs, temperature=300., width=.015, dt=.10, correction="both",
     times = np.arange(int(np.ceil(8*vib.HB/(width*dt)))+1)*dt
     minima, frames, totals = {}, {}, {}
     pairs = {s: {} for s in inputs}
+    local = {}
     derivative = None
     methods = set()
     settings = {}
@@ -87,6 +89,8 @@ def build(inputs, temperature=300., width=.015, dt=.10, correction="both",
         if state != "S0" and "e_"+state.lower() not in frame:
             raise ValueError(f"{state} is missing from {sp}")
         frames[state] = frame
+        if ht and (state == "T1" or {"S0", "S1"} <= inputs.keys()):
+            local[state] = herzberg.read(text, minimum, state, inputs)
         if state == 'S1' and 'S0' in inputs and nac:
             vector = (derivative_from_sp(text, minimum) if nac == 'auto'
                       else np.loadtxt(nac, ndmin=2) @ r)
@@ -139,12 +143,17 @@ def build(inputs, temperature=300., width=.015, dt=.10, correction="both",
                 if abs(curvature) > max(1e-10, pair["lambda_final"]):
                     warnings.warn(f"{i} to {f}: curvature exceeds SP relaxation. "
                                   "Validate soft modes and electronic state character.")
-            fc, ic = vib.correlation(minima[i].energy, minima[f].energy, j, k, kbt, times,
-                                     derivative if (i, f) == ('S1', 'S0') else None)
-            pair["corr"] = fc
+            operators = {}
+            if ht:
+                operators = herzberg.operators(local, i, f, j, k, minima[i].energy)
+                pair["ht_anchor"] = "T1" if "T1" in (i, f) else i
+            fc, ic, traces = vib.correlation(
+                minima[i].energy, minima[f].energy, j, k, kbt, times,
+                derivative if (i, f) == ('S1', 'S0') else None, operators=operators)
+            pair.update(corr=fc, **traces)
             if ic is not None:
                 pair["ic"] = ic
-            for values in (fc, ic):
+            for values in (fc, ic, *traces.values()):
                 if values is not None:
                     vib.density(pair, values, width)
             pairs[i][f] = pair
@@ -174,10 +183,10 @@ def menu(correction):
         if nac.lower() == 'none':
             nac = None
     model = input("FC model [zp] (SP-constrained internal coordinates) "
-                  "or cartesian: ").strip().lower() or "zp"
+                  "or cartesian, or ht (zp + experimental TDA FC/HT): ").strip().lower() or "zp"
     temperature = float(input("Temperature in K [300]: ") or 300)
     width = float(input("Residual Gaussian sigma in eV [0.015]: ") or .015)
     dt = float(input("Time step in fs [0.10]: ") or .10)
     prefix = input("File prefix [FC]: ").strip() or "FC"
     return build(inputs, temperature, width, dt, correction, nac, prefix=prefix,
-                 references=references, model=model)
+                 references=references, model="zp" if model == "ht" else model, ht=model == "ht")

@@ -50,7 +50,7 @@ def interface(correction=None, legacy_reorganization=False):
         "\t8 - Perform tuning of long range corrected functional"
     )
     print("\t9 - Perform empirical tuning of a long range corrected functional")
-    print("\t10 - Generate Franck-Condon ensembles (absorption, emission, ISC, IC)")
+    print("\t10 - Generate Franck-Condon or FC/HT ensembles (absorption, emission, ISC, IC)")
     print('\n')
     nemo.tools.check_for_updates('nemophoto')
     operation = input()

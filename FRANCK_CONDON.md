@@ -145,3 +145,60 @@ and residual width in eV. The time origin is zero. No original log files
 are needed for solvent scans. Legacy CSV files still use the CSV reader.
 The old two_ic fixed-format reader imports electronic data and dipole directions
 only. Old IC tables cannot substitute for momentum correlations.
+
+## Experimental Herzberg–Teller calculation
+
+Choose `ht` at the option 10 model prompt or use
+`fc.build(inputs, ht=True, nac="auto", prefix="FCHT")`. This adds linear
+operators to the default SP-constrained model. Use a separate prefix for
+the ordinary FC comparison. Use this branch of NEMO with NEMOView.
+Older readers may ignore the additional traces.
+
+For each geometry use one Q-Chem batch with the same restricted reference,
+atom order, basis, functional and TDA settings. Separate jobs with `@@@`.
+Use `$molecule read` and `SCF_GUESS READ` after the first step.
+
+1. Mixed vacuum SP with CALC_SOC and STS_MOM.
+2. Usual mixed PCM SP for the NEMO solvent correction.
+3. Vacuum singlets only with STS_MOM and CALC_NAC. Include root zero and
+   all singlets in the derivative coupling list.
+4. Vacuum triplets only with STS_MOM and CALC_NAC. Include all triplets
+   starting at one. Only the T1 geometry needs this step for this model.
+
+For five roots per spin, set CIS_DER_NUMSTATE to 6 and 5 respectively.
+Expect 15 singlet and 10 triplet ETF vectors. Check that the local Q-Chem
+version supports triplet-only NACs together with signed transition moments.
+Keep all steps in the same log. The parser checks same-spin root energies
+and rotates the NAC vectors into the frequency frame. It aligns relative
+signs using a connected set of signed transition dipoles at the same
+geometry. Ambiguous signs, inconsistent moments, incomplete pairs and
+unresolved roots cause errors. SCF guesses alone cannot align phases.
+
+| Channel | Expansion |
+| --- | --- |
+| S0 absorption and S1 fluorescence | Local transition dipole at each initial minimum |
+| T1 phosphorescence | Perturbative dipole at T1, differentiating both dipoles and SOCs at fixed denominators |
+| S1 ↔ T1 | Common T1 SOC operator transformed to S1 with the fitted rotation and displacement |
+| T1 to S0 nonradiative | Ground–triplet SOC at T1 |
+| S1 to S0 IC | Existing momentum correlation, independently selectable |
+| Higher roots without frequency pairs | Existing electronic treatment |
+
+The approximation uses real spin-free TDA states. For an electronic matrix
+V and antisymmetric derivative couplings D, the retained state-mixing
+derivative is `-D_left V + V D_right`. It omits outside-space response,
+explicit SOC operator derivatives and derivatives of the phosphorescence
+energy denominators. Check convergence with the number of roots. Close
+resonances may invalidate perturbation theory. The parser assumes the ETF
+vector printed for i,j is ⟨i|∂j⟩ in inverse bohr. Verify the sign and
+magnitude against phase-aligned directional finite differences before
+using interference terms quantitatively. A common T1 expansion avoids
+assigning a relative electronic phase across minima. Its constant term
+can differ from the default two-endpoint FC average.
+
+The harmonic trace includes the constant, interference and quadratic
+intensity contributions of a linear amplitude. The extra LX datasets
+`ht_mu` (atomic dipole units squared) and `ht_soc` (eV squared) already
+include the electronic strengths. They retain the time-zero thermal
+mean square. Reported dipoles and SOCs use its square root. The usual
+triplet spin average is applied once to rates. `ht_anchor` records the
+expansion geometry and `corr` retains the normalized FC trace.

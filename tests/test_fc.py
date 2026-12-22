@@ -29,7 +29,9 @@ def test_rotated_unequal_oscillators_against_quadrature():
     k = np.array([.03, -.01])
     t = np.arange(20)*.4
     d = np.array([.25, -.1])
-    f, ic = vib.correlation(ei, ef, j, k, .001, t, d)
+    c = np.array([.4+.2j])
+    g = np.array([[.3, -.17j]])
+    f, ic, traces = vib.correlation(ei, ef, j, k, .001, t, d, operators={"mu": (c, g)})
     a = j*np.sqrt(ef[:, None]/ei)
     u, w = np.polynomial.hermite.hermgauss(46)
     x = np.array(np.meshgrid(u, u)).reshape(2, -1)
@@ -39,10 +41,10 @@ def test_rotated_unequal_oscillators_against_quadrature():
     def basis(y):
         n = np.arange(20)[:, None]
         return eval_hermite(n, y)/np.sqrt(2.**n*factorial(n))
-    for target, factor in [(f, 1.), (ic, -d@x)]:
+    for target, factor in [(f, 1.), (ic, -d@x), (traces["mu"], c+g[0]@x)]:
         amp = (basis(y[0])*weights*factor) @ basis(y[1]).T
         energies = np.add.outer(ef[0]*np.arange(20), ef[1]*np.arange(20))
-        ref = (amp**2).ravel() @ np.exp(-1j*np.outer(energies, t)/vib.HB)
+        ref = (abs(amp)**2).ravel() @ np.exp(-1j*np.outer(energies, t)/vib.HB)
         np.testing.assert_allclose(target, ref, atol=1e-10)
 
 
@@ -58,8 +60,8 @@ def molecular_data(state):
                               soc_t1_s1=.00012, soc_t2_s1=.0002)])
 
 
-@pytest.mark.parametrize("model", ["cartesian", "zp"])
-def test_legacy_and_nemoview(tmp_path, monkeypatch, model):
+@pytest.mark.parametrize("model, ht", [("cartesian", False), ("zp", False), ("zp", True)])
+def test_legacy_and_nemoview(tmp_path, monkeypatch, model, ht):
     inputs = {}
     for state, r in zip(["S0", "S1", "T1"], [.74, .89, .85]):
         sp = tmp_path / (state+".out")
@@ -101,8 +103,14 @@ Have a nice day
 
     refs = {s: -1.2 + e/fc_input.HA for s, e in wells.items()} if model == "zp" else None
     monkeypatch.setattr(analysis, "gather_data", electronic)
+    if ht:
+        def operators(text, minimum, state, targets):
+            return dict(mu=(np.array([.5]), np.array([[.1]])),
+                        isc=(np.array([.0002j]), np.array([[.0004j]])),
+                        ground=(np.array([.0001]), np.array([[-.0001]])))
+        monkeypatch.setattr(fc.herzberg, "read", operators)
     with pytest.warns(UserWarning):
-        paths = fc.build(inputs, directory=tmp_path, dt=.2, width=.03, model=model, references=refs)
+        paths = fc.build(inputs, directory=tmp_path, dt=.2, width=.03, model=model, references=refs, ht=ht)
     s0, s, t = [analysis.Ensemble(io.BytesIO(p.read_bytes()), name='test') for p in paths.values()]
     forward = s.data.attrs["fc"]["T1"]
     reverse = t.data.attrs["fc"]["S1"]
@@ -113,14 +121,21 @@ Have a nice day
         assert forward["e00"] == pytest.approx(-.1)
         kbt = s.data.kbT[0]
         for static, optical in [(0., 0.), (.5, .32)]:
-            kf = vib.resonance(forward, static, optical, kbt)[0]
-            kr = vib.resonance(reverse, static, optical, kbt)[0]
+            key = "ht_soc" if ht else "corr"
+            kf = vib.resonance(forward, static, optical, kbt, key)[0]
+            kr = vib.resonance(reverse, static, optical, kbt, key)[0]
             assert kr/kf == pytest.approx(np.exp(
                 (forward["e00"] - static*forward["slope"])/kbt), rel=1e-7)
     else:
         assert "balance_shift" not in forward
     solvent = (3, 1.4)
     absorb, _ = s0.complete_abs(solvent)
+    if ht:
+        from scipy.constants import hbar, electron_volt
+        expected = vib.resonance(forward, .5, .96/2.96, kbt, "ht_soc")[0]
+        assert s.rate(solvent).iloc[1, 1] == pytest.approx(2*np.pi*electron_volt/hbar*expected, rel=1e-5)
+        assert "ht_mu" in s0.data.attrs["fc"]["S1"]
+        assert {"ht_mu", "ht_soc"} <= t.data.attrs["fc"]["S0"].keys()
     assert absorb.Total.max() > 0
     assert np.isclose(absorb.S1.sum(), absorb.Total.sum())
     for ensemble in (s, t):

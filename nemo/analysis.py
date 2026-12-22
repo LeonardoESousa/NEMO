@@ -14,6 +14,7 @@ import nemo.tools
 import nemo.parser
 import nemo.eom
 from nemo import storage, vibronic
+from nemo.fc_input import HA
 
 # pylint: disable=unbalanced-tuple-unpacking
 
@@ -760,6 +761,9 @@ def rates(initial, dielec, data=None, ensemble_average=False, detailed=False, *,
     if ground is not None:
         x_axis, density, gap, sigma_fc = vibronic.optical_band(
             ground, alphast2, alphaopt2, kbt, emission=True)
+        if "ht_mu" in ground:
+            strength = np.array([2/(3*HA)])
+            tdm = np.sqrt(max(0., ground["ht_mu"][0].real))
         y_axis = constante / HBAR_EV * strength[:, None] * x_axis**3 * density
         radiative_rate = np.array([trapezoid(y_axis[0], x_axis)])
         radiative_width = radiative_rate*HBAR_EV
@@ -836,8 +840,12 @@ def rates(initial, dielec, data=None, ensemble_average=False, detailed=False, *,
             column += int(spin == "t")
             socs_complete[0, column] = np.sqrt(pair["soc2"])
         density0, delta[0, column], sigma[0, column] = vibronic.resonance(
-            pair, alphast2, alphaopt2, kbt)
-        y_axis[0, column] = 2*np.pi/HBAR_EV * socs_complete[0, column]**2 * density0
+            pair, alphast2, alphaopt2, kbt, "ht_soc" if "ht_soc" in pair else "corr")
+        if "ht_soc" in pair:
+            socs_complete[0, column] = np.sqrt(max(0., pair["ht_soc"][0].real))
+        else:
+            density0 *= socs_complete[0, column]**2
+        y_axis[0, column] = 2*np.pi/HBAR_EV * density0
     if ground is not None and "ic" in ground:
         density0, gap, broadening = vibronic.resonance(ground, alphast2, alphaopt2, kbt, "ic")
         y_axis = np.column_stack((y_axis, [2*np.pi/HBAR_EV * density0]))
@@ -1058,11 +1066,14 @@ def absorption(initial, dielec, data=None, save=False, detailed=False, nstates=-
     )
     y_axis = constante * oscs * nemo.tools.gauss(x_axis, deltae_lambda, l_total)
     if fc_pair is not None and fc_column < nstates:
+        if "ht_mu" in fc_pair:
+            strength = 2/(3*HA)
         y_axis[0, fc_column] = (constante*strength*x_axis *
                                 np.interp(x_axis, band, density, left=0, right=0))
         deltae_lambda[0, fc_column, 0] = gap
         l_total[0, fc_column, 0] = broadening
-        oscs[0, fc_column, 0] = strength*gap
+        oscs[0, fc_column, 0] = (strength*trapezoid(band*density, band)
+                                 if "ht_mu" in fc_pair else strength*gap)
     mean_y, _ = rate_and_uncertainty(y_axis)
     # Sum transitions before averaging to retain their covariance.
     _, sigma = rate_and_uncertainty(np.sum(y_axis, axis=1))
