@@ -461,12 +461,88 @@ def sample_single_geometry(args):
     )
 
 
+def _archive_modes(text, geom, atoms, masses, printed):
+    """Return Gaussian archive modes in the sampling frame, or None if absent."""
+    from scipy.constants import physical_constants
+
+    marker = r"1\1\GINC-"
+    if marker not in text:
+        return None
+    archive = "".join(text.rsplit(marker, 1)[1].split()).split("\\\\")
+    if len(archive) < 6 or "NImag=" not in archive[4]:
+        return None
+    rows = [line.split(",") for line in archive[3].split("\\")[1:]]
+    if [row[0].split("(")[0] for row in rows] != list(atoms):
+        raise ValueError("Gaussian archive atom order differs from the frequency geometry")
+    xyz = np.array([row[-3:] for row in rows], dtype=float)
+    # Force constants are in the archive frame, often NOT Standard orientation.
+    x = xyz - xyz.mean(axis=0)
+    y = geom - geom.mean(axis=0)
+    u, _, vt = np.linalg.svd(x.T @ y)
+    u[:, -1] *= np.linalg.det(u @ vt)
+    rotation = u @ vt
+    if not np.allclose(x @ rotation, y, atol=1e-5, rtol=0):
+        raise ValueError("Gaussian archive geometry does not match the sampling geometry")
+
+    size = xyz.size
+    packed = archive[5].replace("D", "E").split(",")
+    if len(packed) != size * (size + 1) // 2:
+        return None
+    force = np.zeros((size, size))
+    force[np.tril_indices(size)] = np.asarray(packed, dtype=float)
+    force += np.tril(force, -1).T
+    if not np.all(np.isfinite(force)):
+        raise ValueError("Nonfinite Gaussian archive force constants")
+
+    # Project translations and rotations out before diagonalization, including
+    # for linear molecules where there are only five rigid directions.
+    rigid = _rigid_basis(xyz, masses)
+    basis = np.linalg.qr(rigid, mode="complete")[0][:, rigid.shape[1]:]
+    root_mass = np.repeat(np.sqrt(masses), 3)
+    cart = basis / root_mass[:, None]
+    eig, vec = np.linalg.eigh(cart.T @ force @ cart)
+    hartree = physical_constants["Hartree energy"][0]
+    bohr = physical_constants["Bohr radius"][0]
+    omega = np.sqrt(np.abs(eig) * hartree / nemo.parser.AMU) / bohr
+    if (np.any(eig <= 0) or omega.shape != printed.shape or
+            not np.allclose(omega, printed, atol=0.5 * 2*np.pi*LIGHT_SPEED*100, rtol=2e-5)):
+        raise ValueError("Gaussian archive Hessian disagrees with printed frequencies. "
+                         "Check masses and use a single complete frequency job.")
+
+    modes = cart @ vec
+    norms = np.linalg.norm(modes, axis=0)
+    reduced = nemo.parser.AMU / norms**2
+    modes = (modes / norms).T.reshape(-1, len(atoms), 3) @ rotation
+    return omega, reduced, modes.transpose(1, 2, 0)
+
+
+def _sampling_modes(freqlog, geom, atoms, atomic_masses, freqs, reduced, progress):
+    if nemo.parser.check_software(freqlog) == "Gaussian":
+        with open(freqlog, encoding="utf-8") as handle:
+            text = handle.read()
+        result = _archive_modes(text, geom, atoms, atomic_masses, freqs)
+        if result is not None:
+            if progress:
+                print(f"Normal modes: Gaussian archive Hessian ({len(freqs)} modes)")
+            return result
+        if "Coord Atom Element:" in text:
+            if progress:
+                print("Normal modes: Gaussian HPModes table")
+        else:
+            warnings.warn("No complete Gaussian archive Hessian or HPModes table. "
+                          "Sampling rounded normal modes.", RuntimeWarning, stacklevel=3)
+    return freqs, reduced, nemo.parser.pega_modos(geom, freqlog)
+
+
 def sample_geometries(freqlog, num_geoms, temp, show_progress=False,
                       rotor_cutoff=100.0, rotor_svd_cutoff=1e-8,
                       seed=None, max_attempts=10000, atomic_masses=None,
-                      rotor_min_angle=0.15, bond_tolerance=0.35):
+                      rotor_min_angle=0.15, bond_tolerance=0.35, *,
+                      return_metadata=False):
     """Sample harmonic amplitudes with a finite-rotation torsional correction.
 
+    Gaussian logs use archive Hessians when available, then printed modes.
+    return_metadata: append angular frequencies (rad/s) and reduced masses (kg).
     atomic_masses: optional per-atom masses in amu (e.g. isotope overrides).
     rotor_min_angle: above-cutoff modes qualify when >=50% torsional and any
         rotor has >= this one-sigma amplitude in radians; None disables this.
@@ -491,26 +567,27 @@ def sample_geometries(freqlog, num_geoms, temp, show_progress=False,
         raise ValueError("bond_tolerance must lie strictly between 0 and 1, or be None")
     geom, atomos = nemo.parser.pega_geom(freqlog)
     freqs, masses = nemo.parser.pega_freq(freqlog)
-    normal_coord = nemo.parser.pega_modos(geom, freqlog)
     geom = np.asarray(geom, dtype=float)
     freqs, masses = np.asarray(freqs), np.asarray(masses)
-    normal_coord = np.asarray(normal_coord)
     if geom.shape != (len(atomos), 3) or not len(atomos) or not np.all(np.isfinite(geom)):
         raise ValueError("Invalid reference geometry")
     if (freqs.ndim != 1 or not len(freqs) or masses.shape != freqs.shape or
             not np.all(np.isfinite(freqs)) or np.any(freqs <= 0) or
             not np.all(np.isfinite(masses)) or np.any(masses <= 0)):
         raise ValueError("Sampling requires finite, strictly positive frequencies and reduced masses")
-    if (normal_coord.shape != (len(atomos), 3, len(freqs)) or
-            not np.all(np.isfinite(normal_coord)) or
-            np.any(np.linalg.norm(normal_coord, axis=(0, 1)) == 0)):
-        raise ValueError("Normal modes are missing, nonfinite, zero, or have inconsistent dimensions")
     if atomic_masses is None:
         atomic_masses = _sampling_atomic_masses(atomos, freqlog)
     atomic_masses = np.asarray(atomic_masses, dtype=float)
     if (atomic_masses.shape != (len(atomos),) or
             not np.all(np.isfinite(atomic_masses)) or np.any(atomic_masses <= 0)):
         raise ValueError("atomic_masses must contain one positive finite mass per atom")
+    freqs, masses, normal_coord = _sampling_modes(
+        freqlog, geom, atomos, atomic_masses, freqs, masses, show_progress)
+    normal_coord = np.asarray(normal_coord)
+    if (normal_coord.shape != (len(atomos), 3, len(freqs)) or
+            not np.all(np.isfinite(normal_coord)) or
+            np.any(np.linalg.norm(normal_coord, axis=(0, 1)) == 0)):
+        raise ValueError("Normal modes are missing, nonfinite, zero, or have inconsistent dimensions")
     distances = distance_matrix(geom)
     if np.any(distances[np.triu_indices(len(geom), 1)] <= 1e-10):
         raise ValueError("Reference geometry contains coincident atoms")
@@ -585,6 +662,8 @@ def sample_geometries(freqlog, num_geoms, temp, show_progress=False,
                       RuntimeWarning, stacklevel=2)
 
     numbers = np.round(numbers, 4)
+    if return_metadata:
+        return numbers, atomos, structures, freqs, masses
     return numbers, atomos, structures
 
 
@@ -599,8 +678,8 @@ def make_ensemble(freqlog, num_geoms, temperature, header, bottom):
         pass
     counter = nemo.tools.start_counter()
     print("\nGenerating geometries...\n")
-    numbers, atomos, A = sample_geometries(freqlog, num_geoms, temperature, show_progress=True)
-    F, M = nemo.parser.pega_freq(freqlog)
+    numbers, atomos, A, F, M = sample_geometries(
+        freqlog, num_geoms, temperature, show_progress=True, return_metadata=True)
     # convert numbers to dataframe
     numbers = pd.DataFrame(
         numbers, columns=[f"mode_{i+1}" for i in range(np.shape(numbers)[1])]
