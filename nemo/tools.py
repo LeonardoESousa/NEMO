@@ -233,21 +233,31 @@ def _canonical_torsion(geom, atom_a, atom_b, fragment, other,
 
 
 def _sampling_atomic_masses(atomos, freqlog):
-    """Use Gaussian's printed isotope masses, otherwise standard atomic weights.
+    """Use printed Gaussian or Q-Chem isotope masses, otherwise standard atomic weights.
 
-    For isotope calculations without printed Gaussian masses, supply the
+    For isotope calculations without printed masses, supply the
     atomic_masses argument to sample_geometries (amu, in geometry order).
     """
     import re
     printed = []
+    qchem_masses = []
     with open(freqlog, encoding="utf-8") as handle:
         for line in handle:
+            if "Has Mass" in line:
+                fields = line.split()
+                if len(fields) >= 7 and fields[0] == "Atom" and fields[2] == "Element":
+                    qchem_masses.append((int(fields[1]), fields[3], float(fields[6])))
             match = re.search(r"Atom\s+\d+\s+has atomic number\s+\d+"
                               r"\s+and mass\s+([\d.EeDd+-]+)", line)
             if match:
                 printed.append(float(match[1].replace("D", "E")))
                 if len(printed) == len(atomos):
                     return np.asarray(printed)
+    if qchem_masses:
+        rows = qchem_masses[-len(atomos):]
+        if [(i, symbol) for i, symbol, _ in rows] != list(enumerate(atomos, 1)):
+            raise ValueError("Q-Chem atomic masses do not match the frequency geometry")
+        return np.array([mass for _, _, mass in rows])
     symbols = ("H He Li Be B C N O F Ne Na Mg Al Si P S Cl Ar K Ca "
                "Sc Ti V Cr Mn Fe Co Ni Cu Zn Ga Ge As Se Br Kr Rb Sr Y Zr "
                "Nb Mo Tc Ru Rh Pd Ag Cd In Sn Sb Te I Xe").split()
@@ -463,8 +473,6 @@ def sample_single_geometry(args):
 
 def _archive_modes(text, geom, atoms, masses, printed):
     """Return Gaussian archive modes in the sampling frame, or None if absent."""
-    from scipy.constants import physical_constants
-
     marker = r"1\1\GINC-"
     if marker not in text:
         return None
@@ -494,6 +502,13 @@ def _archive_modes(text, geom, atoms, masses, printed):
     if not np.all(np.isfinite(force)):
         raise ValueError("Nonfinite Gaussian archive force constants")
 
+    return _hessian_modes(force, xyz, masses, printed, rotation, "Gaussian archive")
+
+
+def _hessian_modes(force, xyz, masses, printed, rotation, source, mass_scales=(1.,)):
+    """Project a Cartesian force matrix in Hartree/bohr² and check its spectrum."""
+    from scipy.constants import physical_constants
+
     # Project translations and rotations out before diagonalization, including
     # for linear molecules where there are only five rigid directions.
     rigid = _rigid_basis(xyz, masses)
@@ -504,20 +519,45 @@ def _archive_modes(text, geom, atoms, masses, printed):
     hartree = physical_constants["Hartree energy"][0]
     bohr = physical_constants["Bohr radius"][0]
     omega = np.sqrt(np.abs(eig) * hartree / nemo.parser.AMU) / bohr
-    if (np.any(eig <= 0) or omega.shape != printed.shape or
-            not np.allclose(omega, printed, atol=0.5 * 2*np.pi*LIGHT_SPEED*100, rtol=2e-5)):
-        raise ValueError("Gaussian archive Hessian disagrees with printed frequencies. "
+    for scale in mass_scales:
+        if (np.all(eig > 0) and omega.shape == printed.shape and
+                np.allclose(omega * np.sqrt(scale), printed,
+                            atol=0.5 * 2*np.pi*LIGHT_SPEED*100, rtol=2e-5)):
+            omega *= np.sqrt(scale)
+            break
+    else:
+        raise ValueError(f"{source} Hessian disagrees with printed frequencies. "
                          "Check masses and use a single complete frequency job.")
 
     modes = cart @ vec
     norms = np.linalg.norm(modes, axis=0)
     reduced = nemo.parser.AMU / norms**2
-    modes = (modes / norms).T.reshape(-1, len(atoms), 3) @ rotation
+    modes = (modes / norms).T.reshape(-1, len(xyz), 3) @ rotation
     return omega, reduced, modes.transpose(1, 2, 0)
 
 
 def _sampling_modes(freqlog, geom, atoms, atomic_masses, freqs, reduced, progress):
-    if nemo.parser.check_software(freqlog) == "Gaussian":
+    software = nemo.parser.check_software(freqlog)
+    if software == "QChem":
+        from . import qchem_hessian
+
+        with open(freqlog, encoding="utf-8") as handle:
+            text = handle.read()
+        result = qchem_hessian.read_force(text, atomic_masses)
+        if result is not None:
+            force, weighted, label = result
+            if not np.all(np.isfinite(force)) or not np.allclose(force, force.T, atol=1e-8):
+                raise ValueError("Invalid or asymmetric Q-Chem Hessian")
+            modes = _hessian_modes(
+                (force + force.T) / 2, geom, atomic_masses, freqs, np.eye(3),
+                "Q-Chem", qchem_hessian.mass_scales() if weighted else (1.,))
+            if progress:
+                print(f"Normal modes: Q-Chem Hessian ({len(freqs)} modes, {label})")
+            return modes
+        warnings.warn("No Q-Chem frequency Hessian found. Sampling rounded normal "
+                      "modes. Request VIBMAN_PRINT 4 for Hessian output.",
+                      RuntimeWarning, stacklevel=3)
+    elif software == "Gaussian":
         with open(freqlog, encoding="utf-8") as handle:
             text = handle.read()
         result = _archive_modes(text, geom, atoms, atomic_masses, freqs)
@@ -541,7 +581,7 @@ def sample_geometries(freqlog, num_geoms, temp, show_progress=False,
                       return_metadata=False):
     """Sample harmonic amplitudes with a finite-rotation torsional correction.
 
-    Gaussian logs use archive Hessians when available, then printed modes.
+    Gaussian and Q-Chem logs use available frequency Hessians before printed modes.
     return_metadata: append angular frequencies (rad/s) and reduced masses (kg).
     atomic_masses: optional per-atom masses in amu (e.g. isotope overrides).
     rotor_min_angle: above-cutoff modes qualify when >=50% torsional and any
