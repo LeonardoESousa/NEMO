@@ -102,7 +102,7 @@ Some observations:
 2. The long-range parameter is set to 0.1843 $\text{bohr}^{-1}$. This is done by including the keywords `iop(3/108=0184300000) iop(3/107=0184300000)`. If these keywords are not added, the default $\omega$ value is used.
 3. In the excited state calculations, TDA is being invoked. If you do not wish to use it, substitute the keyword `TDA` with `TD`.
 4. It is recommended to use the `tight` keyword in the optimization step, especially for molecules with very low frequency modes. However, this ins not mandatory. 
-5. The `noraman` keyword is used in the frequency jobs to speed up calculations. 
+5. `Freq=(NoRaman,HPModes)` skips Raman intensities and prints high-precision displacements. Keep the complete log. NEMO uses the Gaussian archive Hessian when available and otherwise reads the `HPModes` table.
 6. In the examples below, the optimization and frequency steps are separated in two consecutive jobs. If you make changes in the inputs for one job, make sure to make the same modification to the second job. 
 
 #### **IMPORTANT!**
@@ -128,7 +128,7 @@ TITLE
 %nproc=40
 %mem=100GB
 %chk=s0.chk
-# lc-whpbe/6-31G(d,p) iop(3/108=0184300000) iop(3/107=0184300000) freq=noraman geom=allcheck
+# lc-whpbe/6-31G(d,p) iop(3/108=0184300000) iop(3/107=0184300000) freq=(noraman,hpmodes) geom=allcheck
 ```
 
 
@@ -149,7 +149,7 @@ TITLE
 %nproc=40
 %mem=100GB
 %chk=s1.chk
-# lc-whpbe/6-31G(d,p) iop(3/108=0184300000) iop(3/107=0184300000) TDA freq=noraman geom=allcheck
+# lc-whpbe/6-31G(d,p) iop(3/108=0184300000) iop(3/107=0184300000) TDA freq=(noraman,hpmodes) geom=allcheck
 ```
 
 
@@ -170,7 +170,7 @@ TITLE
 %nproc=40
 %mem=100GB
 %chk=t1.chk
-# lc-whpbe/6-31G(d,p) iop(3/108=0184300000) iop(3/107=0184300000) TDA=(Triplets) freq=noraman geom=allcheck
+# lc-whpbe/6-31G(d,p) iop(3/108=0184300000) iop(3/107=0184300000) TDA=(Triplets) freq=(noraman,hpmodes) geom=allcheck
 ```
 
 ### QChem
@@ -180,7 +180,9 @@ Some observations:
 1. In the following, the $\text{LRC-}\omega\text{PBE}$ functional is used with the 6-31G(d,p) basis set.
 2. The long-range parameter is set to 0.1843 $\text{bohr}^{-1}$. This is done by including the keywords `omega      184` in the `$rem` section of the calculations. If this keyword is not added, the default $\omega$ value is used. You should also remove it if your functional is not long-range corrected.
 3. In the excited state calculations, TDA is being invoked. If you do not wish to use it, substitute the keyword `RPA     False` with `RPA     True`. 
-4. The input files here contain two jobs, an optimization followed by a frequency calculation. If you make changes in the inputs for one job, make sure to make the same modification to the second job.
+4. Keep the electronic structure settings consistent between optimization and frequency calculations. Add `VIBMAN_PRINT 4` only to the frequency job’s `$rem` section to request the mass-weighted Hessian matrices.
+
+**Check the mode source before launching ensemble single points.** Keep the complete Q-Chem output. During geometry generation, look for `Normal modes: Q-Chem Hessian` in the NEMO output. Existing numerical frequency logs may already contain a full Hessian. If NEMO warns that it is sampling rounded modes, rerun the frequency step at the optimized geometry with `VIBMAN_PRINT 4` for high-precision sampling. For a standalone rerun, replace `$molecule read` with the charge, multiplicity and optimized coordinates.
 
 #### Ground State $(S_0)$
 
@@ -207,6 +209,7 @@ $end
 
 $rem
 JOBTYPE         freq
+VIBMAN_PRINT    4
 METHOD          LRC-wPBE
 OMEGA           184
 BASIS           6-31G(d,p)
@@ -246,6 +249,7 @@ $end
 
 $rem
 JOBTYPE         freq
+VIBMAN_PRINT    4
 METHOD          LRC-wPBE
 OMEGA           184
 BASIS           6-31G(d,p)
@@ -290,6 +294,7 @@ $end
 
 $rem
 JOBTYPE         freq
+VIBMAN_PRINT    4
 METHOD          LRC-wPBE
 OMEGA           184
 BASIS           6-31G(d,p)
