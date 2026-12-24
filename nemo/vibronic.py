@@ -65,7 +65,7 @@ def _trace_log(matrix):
     return result + np.log(np.linalg.eigvals(matrix)).sum()
 
 
-def correlation(ei, ef, j, k, kbt, times, derivative=None, *, operators=None):
+def correlation(ei, ef, j, k, kbt, times, derivative=None, *, operators=None, first=None):
     """Trace over squared oscillator overlaps, optionally with a momentum insertion.
 
     Integrating the two coherent-state wavefunctions gives the generating
@@ -77,6 +77,13 @@ def correlation(ei, ef, j, k, kbt, times, derivative=None, *, operators=None):
     their unnormalized component-summed traces as an extra dictionary.
     A derivative on the initial wavefunction multiplies F by d + v.z.
     """
+    # For explicit rotors retain both electronic contractions. Time
+    # phases are common to bra and ket and must never be conjugated.
+    if first is not None:
+        for key, (c, _) in (operators or {}).items():
+            first[key] = np.empty((2, len(times), len(c)), complex)
+        if derivative is not None:
+            first["ic"] = np.empty((2, len(times), 1), complex)
     n = len(ei)
     a = j * np.sqrt(ef[:, None] / ei)
     b = np.asarray(k) * SCALE * np.sqrt(ef)
@@ -118,15 +125,22 @@ def correlation(ei, ef, j, k, kbt, times, derivative=None, *, operators=None):
             if factors.shape[1] > 1:
                 solution[:, 1:] += np.linalg.solve(identity + zb, rhs[:, 1:])
             if ic is not None:
+                if first is not None:
+                    first["ic"][:, idx, 0] = d + v @ mean
                 ic[idx] = (d + v @ mean)**2 + .5*v @ solution[:, 1]
             for key, (offset, w, cols) in insertions.items():
                 # Conjugate only electronic coefficients, never the time phases.
                 bra = offset.conj() + w.conj().T @ mean
                 ket = offset + w.T @ mean
+                if first is not None:
+                    first[key][:, idx] = bra, ket
                 traces[key][idx] = bra @ ket + .5*np.sum(w.conj()*solution[:, cols])
     fc = np.exp(logs - logs[0])
     if not np.all(np.isfinite(fc)) or np.max(abs(fc)) > 1.00001:
         raise ValueError("Unstable FC trace")
+    if first is not None:
+        for value in first.values():
+            value *= fc[None, :, None]
     result = fc, None if ic is None else fc*ic
     if operators is None:
         return result

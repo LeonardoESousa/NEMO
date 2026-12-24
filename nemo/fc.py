@@ -3,7 +3,7 @@ from pathlib import Path
 import re
 import warnings
 import numpy as np
-from . import analysis, fc_fit, ht as herzberg, storage, vibronic as vib
+from . import analysis, fc_fit, fc_rotors, fc_methyl, ht as herzberg, storage, vibronic as vib
 from .fc_input import HA, read_minimum, reference, sp_rotation, derivative_from_sp
 
 
@@ -45,16 +45,20 @@ def pair_data(a, b, frames, minima, totals, dt, width):
 
 
 def build(inputs, temperature=300., width=.015, dt=.10, correction="both",
-          nac="auto", directory=".", prefix="FC", references=None, *, model="zp", ht=False):
+          nac="auto", directory=".", prefix="FC", references=None, *, model="zp", ht=False, rotors="harmonic"):
     """Generate LX files from a mapping of state to (frequency, SP).
 
     Width is residual sigma in eV and dt is in fs. Model 'zp' fits both SP
     relaxations using zero-point-weighted internal coordinates. Select
     'cartesian' for the original Cartesian harmonic transformation.
+    With zp, rotors="coupled" matches thermal rotor variances and
+    rotors="methyl" treats methyl groups as independent quantum rotors.
     ht=True adds experimental TDA sum-over-states linear operators.
     """
     if model not in ("zp", "cartesian"):
         raise ValueError("Choose zp or cartesian for the FC model")
+    if rotors not in ("harmonic", "coupled", "methyl") or (model != "zp" and rotors != "harmonic"):
+        raise ValueError("Rotor treatments require zp and harmonic, coupled or methyl")
     if len(inputs) < 2 or not set(inputs) <= {"S0", "S1", "T1"}:
         raise ValueError("Supply at least two of S0, S1 and T1")
     if not all(np.isfinite(v) and v > 0 for v in (temperature, width, dt)):
@@ -67,12 +71,26 @@ def build(inputs, temperature=300., width=.015, dt=.10, correction="both",
     times = np.arange(int(np.ceil(8*vib.HB/(width*dt)))+1)*dt
     minima, frames, totals = {}, {}, {}
     pairs = {s: {} for s in inputs}
-    local = {}
+    local, methyl, angular = {}, {}, {}
+    rotor_bonds = None
     derivative = None
     methods = set()
     settings = {}
     for state, (freq, sp) in inputs.items():
-        minimum = minima[state] = read_minimum(freq)
+        minimum = read_minimum(freq)
+        if rotors != "harmonic":
+            if rotors == "coupled":
+                minimum, bonds = fc_rotors.coupled(minimum, kbt)
+            else:
+                reduced, part = fc_methyl.partition(minimum)
+                bonds = [] if part is None else part.bonds
+                if part is not None:
+                    methyl[state] = part
+            if rotor_bonds is not None and rotor_bonds != bonds:
+                raise ValueError("Inconsistent rotor bonds across minima")
+            rotor_bonds = bonds
+            print(f"{state} {rotors} rotor count = {len(bonds)}")
+        minima[state] = reduced if state in methyl else minimum
         text = Path(sp).read_text()
         r = sp_rotation(text, minimum)
         first = text.split('Have a nice day')[0]
@@ -91,6 +109,9 @@ def build(inputs, temperature=300., width=.015, dt=.10, correction="both",
         frames[state] = frame
         if ht and (state == "T1" or {"S0", "S1"} <= inputs.keys()):
             local[state] = herzberg.read(text, minimum, state, inputs)
+            if state in methyl:
+                angular[state] = {key: g @ part.tangent for key, (_, g) in local[state].items()}
+                local[state] = {key: (c, g @ part.bath) for key, (c, g) in local[state].items()}
         if state == 'S1' and 'S0' in inputs and nac:
             vector = (derivative_from_sp(text, minimum) if nac == 'auto'
                       else np.loadtxt(nac, ndmin=2) @ r)
@@ -99,7 +120,10 @@ def build(inputs, temperature=300., width=.015, dt=.10, correction="both",
             else:
                 if vector.shape != minimum.xyz.shape or not np.isfinite(vector).all():
                     raise ValueError("Expected one finite x y z NAC row per atom in SP orientation")
-                derivative = vib.derivative_coefficients(minimum, vector)
+                derivative = vib.derivative_coefficients(minima[state], vector)
+                if state in methyl:
+                    v = vib.derivative_coefficients(minimum, vector)/np.sqrt(minimum.energy)
+                    angular["ic"] = (v @ part.tangent / (vib.SCALE*part.inertia))[None, :]
     if len(methods) != 1:
         raise ValueError("Use the same SP method for all minima")
     for a, b in [('S0', 'S1'), ('S0', 'T1'), ('S1', 'T1')]:
@@ -109,11 +133,17 @@ def build(inputs, temperature=300., width=.015, dt=.10, correction="both",
         if abs(base["e00"]) > np.pi*vib.HB/dt:
             raise ValueError("0-0 energy exceeds Fourier grid. Check references or reduce dt")
         base["model"] = model
+        if rotors != "harmonic":
+            base.update(rotors=rotors, rotor_count=len(rotor_bonds))
         if model == "zp":
             la = _energy(frames, totals, a, b) - _energy(frames, totals, a, a)
             lb = _energy(frames, totals, b, a) - _energy(frames, totals, b, b)
             try:
-                j, k, cost = fc_fit.transform(minima[a], minima[b], la, lb)
+                if methyl:
+                    j, k, cost, angle = fc_methyl.transform(
+                        minima[a], minima[b], methyl[a], methyl[b], la, lb)
+                else:
+                    j, k, cost = fc_fit.transform(minima[a], minima[b], la, lb)
             except (ValueError, np.linalg.LinAlgError) as exc:
                 raise ValueError(f"{a}/{b} FC fit failed: {exc}") from exc
             base["mapping_cost_eV"] = cost
@@ -139,23 +169,39 @@ def build(inputs, temperature=300., width=.015, dt=.10, correction="both",
                 variance = 1/np.tanh(h/(2*kbt))/h
                 curvature = .25*((j**2 @ variance) @ (g**2) - variance @ (h**2))
                 pair["curvature_eV"] = curvature
-                print(f"{i} to {f} mean curvature contribution = {curvature:.6f} eV")
-                if abs(curvature) > max(1e-10, pair["lambda_final"]):
-                    warnings.warn(f"{i} to {f}: curvature exceeds SP relaxation. "
-                                  "Validate soft modes and electronic state character.")
             operators = {}
             if ht:
                 operators = herzberg.operators(local, i, f, j, k, minima[i].energy)
                 pair["ht_anchor"] = "T1" if "T1" in (i, f) else i
+            first = {} if methyl else None
             fc, ic, traces = vib.correlation(
                 minima[i].energy, minima[f].energy, j, k, kbt, times,
-                derivative if (i, f) == ('S1', 'S0') else None, operators=operators)
+                derivative if (i, f) == ('S1', 'S0') else None, operators=operators,
+                **({"first": first} if methyl else {}))
             pair.update(corr=fc, **traces)
             if ic is not None:
                 pair["ic"] = ic
-            for values in (fc, ic, *traces.values()):
-                if values is not None:
-                    vib.density(pair, values, width)
+            if methyl:
+                reverse = (i, f) == ("S1", "T1")
+                grad = {}
+                if "ht_mu" in operators:
+                    grad["ht_mu"] = angular[i]["mu"]
+                if "ht_soc" in operators:
+                    soc = angular["T1"]["ground" if f == "S0" else "isc"]
+                    grad["ht_soc"] = soc.conj() if reverse else soc
+                if ic is not None:
+                    grad["ic"] = angular["ic"]
+                curvature += fc_methyl.merge(methyl[i], methyl[f], angle if i == a else -angle,
+                                              kbt, times, reverse, grad, first, pair)
+                pair["curvature_eV"] = curvature
+            if model == "zp":
+                print(f"{i} to {f} mean curvature contribution = {curvature:.6f} eV")
+                if abs(curvature) > max(1e-10, pair["lambda_final"]):
+                    warnings.warn(f"{i} to {f}: curvature exceeds SP relaxation. "
+                                  "Validate soft modes and electronic state character.")
+            for key in ("corr", "ic", *traces):
+                if key in pair:
+                    vib.density(pair, pair[key], width)
             pairs[i][f] = pair
     for state, path in paths.items():
         storage.write_fc(path, frames[state], pairs[state])
@@ -183,10 +229,13 @@ def menu(correction):
         if nac.lower() == 'none':
             nac = None
     model = input("FC model [zp] (SP-constrained internal coordinates) "
-                  "or cartesian, or ht (zp + experimental TDA FC/HT): ").strip().lower() or "zp"
+                  "or cartesian, ht (harmonic FC+HT), coupled (coupled FC+HT), "
+                  "methyl (independent methyl FC+HT): ").strip().lower() or "zp"
+    ht = model in ("ht", "coupled", "methyl")
+    rotors = model if model in ("coupled", "methyl") else "harmonic"
     temperature = float(input("Temperature in K [300]: ") or 300)
     width = float(input("Residual Gaussian sigma in eV [0.015]: ") or .015)
     dt = float(input("Time step in fs [0.10]: ") or .10)
     prefix = input("File prefix [FC]: ").strip() or "FC"
     return build(inputs, temperature, width, dt, correction, nac, prefix=prefix,
-                 references=references, model="zp" if model == "ht" else model, ht=model == "ht")
+                 references=references, model="zp" if ht else model, ht=ht, rotors=rotors)

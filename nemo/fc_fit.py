@@ -11,7 +11,7 @@ from .tools import adjacency
 from .vibronic import SCALE
 
 
-def _coordinates(graph):
+def _coordinates(graph, *, with_axes=False):
     """Return shared coordinate and difference functions (angstroms, radians)."""
     bonds = np.array(np.where(np.triu(graph))).T
     neighbors = [np.flatnonzero(row) for row in graph]
@@ -59,6 +59,8 @@ def _coordinates(graph):
             tail[:] = np.arctan2(np.sin(tail), np.cos(tail))
         return delta
 
+    if with_axes:
+        return values, difference, torsions[:, 1:3]
     return values, difference
 
 

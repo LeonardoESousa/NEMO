@@ -21,6 +21,62 @@ the existing single-geometry approximation. Do not interpret their sum as a
 fully vibronic total. A changed initial root under solvent reordering
 requires an identity check and the code stops in that case.
 
+## Choosing a torsion treatment
+
+For a new four-job TDA calculation with flexible substituents, select **coupled**
+at the option 10 model prompt. Use **ht** for the earlier harmonic FC+HT
+calculation and **methyl** for a sensitivity check. Blank still selects
+the original zp calculation without HT. Use a different prefix for each run.
+
+```python
+from nemo import fc, analysis
+
+# Omit T1 if only singlet absorption, emission and IC are needed.
+inputs = {s: (f"{s}/freq.log", f"{s}/ht.out") for s in ("S0", "S1", "T1")}
+paths = fc.build(inputs, temperature=298, width=.015, dt=.10, correction="both",
+                 model="zp", ht=True, rotors="coupled", prefix="coupled")
+table = analysis.Ensemble(paths["S1"]).rate((2.77, 1.59))
+for vacuum_pair, label in table.attrs["fc_transitions"].items():
+    print(vacuum_pair, label, table.set_index("Transition").at[label, "Rate(s^-1)"])
+```
+
+The table displays the solvent rank. For example, the vacuum S1 to T1 pair
+may appear as S1~>T2. Only entries in this mapping have stored vibrational
+traces. Other rows can still use the one-geometry estimate. The mapping
+follows the existing energy ordering and does not establish that the same
+electronic character was followed between minima. Inspect root character
+and conformers before combining calculations.
+
+Both rotor options use the same SP relaxation constraints and the same
+electronic inputs as ht. The API also supports FC without HT. The default
+`rotors="harmonic"` preserves previous calls. Cartesian calculations require
+harmonic treatment. No change to the LX reader or file version is required.
+
+* **Coupled** uses nonterminal, acyclic heavy-atom bonds from the sampling
+  code. For each axis, the angular Jacobian A averages the corresponding
+  dihedrals. For a mass-weighted Hessian H the relaxed stiffness is the
+  reciprocal diagonal of A H⁻¹ Aᵀ. The effective inertia is the squared norm
+  of the corresponding column of the pseudoinverse of A. A periodic potential
+  κ(1 − cos(nθ))/n² has the local relaxed stiffness κ, with n = 3 for CH₃
+  and 1 otherwise. Fit H + Aᵀ diag(d) A to the thermally occupied rotor
+  variances folded into one well. The update preserves all cross terms with
+  the remaining vibrations. Rediagonalize before projecting the electronic
+  derivatives. This is a temperature-dependent harmonic approximation.
+* **Methyl** solves independent threefold CH₃ rotors on a periodic grid,
+  retaining their angular and momentum matrix elements and interference
+  with the harmonic bath. It discards methyl–bath Hessian coupling.
+  The rotor potential at the displaced angle consumes part of each SP
+  relaxation budget. Rotor zero-point differences enter the time trace,
+  so the stored e00 offset includes only the bath zero-point correction.
+  With no selected methyl bonds this recovers the harmonic calculation.
+
+The bond selection is topological and can include stiff or conjugated bonds.
+Ring puckering and collective conformer switching are outside the model.
+Local curvature alone cannot determine a real barrier profile. Inspect
+curvature warnings, check weak rates against the energy gap and linewidth,
+and rebuild at each temperature. Neither treatment requires a fitted
+torsional cutoff or additional electronic calculations.
+
 ## Choosing the transformation
 
 Option 10 and `fc.build` default to `model="zp"`. This experimental model uses

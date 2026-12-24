@@ -829,6 +829,7 @@ def rates(initial, dielec, data=None, ensemble_average=False, detailed=False, *,
     y_axis = (
         (2 * np.pi / HBAR_EV) * (socs_complete**2) * nemo.tools.gauss(delta, 0, sigma)
     )
+    fc_transitions = {}
     for target, pair in pairs.items():
         if target == "S0":
             if spin != "t":
@@ -839,6 +840,9 @@ def rates(initial, dielec, data=None, ensemble_average=False, detailed=False, *,
             column = int(np.flatnonzero(target_order[0] == int(target[1:])-1)[0])
             column += int(spin == "t")
             socs_complete[0, column] = np.sqrt(pair["soc2"])
+        # An FC pair follows its vacuum root even when the displayed
+        # target rank changes in the nonequilibrium solvent field.
+        fc_transitions[f"{initial.upper()}~>{target}"] = f"{initial.upper()}~>{final[column]}"
         density0, delta[0, column], sigma[0, column] = vibronic.resonance(
             pair, alphast2, alphaopt2, kbt, "ht_soc" if "ht_soc" in pair else "corr")
         if "ht_soc" in pair:
@@ -853,6 +857,7 @@ def rates(initial, dielec, data=None, ensemble_average=False, detailed=False, *,
         sigma = np.column_stack((sigma, [broadening]))
         socs_complete = np.column_stack((socs_complete, [np.sqrt(ground["ic"][0].real)]))
         final.append("S0")
+        fc_transitions["S1~>S0"] = "S1~>S0"
     if spin == "t":
         y_axis /= 3  # Average the spin-summed rate over the three initial sublevels.
     tau_D = (refractive_index**2 / eps)*1e-12
@@ -912,6 +917,10 @@ def rates(initial, dielec, data=None, ensemble_average=False, detailed=False, *,
         ],
     )
     results.insert(0, "Transition", labels)
+    if pairs:
+        if ground is not None:
+            fc_transitions[f"{initial.upper()}->S0"] = f"{initial.upper()}->S0"
+        results.attrs["fc_transitions"] = fc_transitions
     if detailed:
         breakdown = breakdown_emi(
             chi_s, chi_t, delta_emi, l_total, individual, labels

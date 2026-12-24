@@ -153,6 +153,12 @@ Have a nice day
     assert old.data.attrs == {}
     assert s.rate(solvent).iloc[2, 1] == pytest.approx(old.rate(solvent).iloc[2, 1])
     assert not np.isclose(s.rate((1,1)).iloc[1, 1], s.rate(solvent).iloc[1, 1])
+    before = s.rate(solvent)
+    assert before.attrs["fc_transitions"]["S1~>T1"] == "S1~>T1"
+    s.data["e_t2"] = 1.0
+    after = s.rate(solvent)
+    assert after.attrs["fc_transitions"]["S1~>T1"] == "S1~>T2"
+    assert after.iloc[2, 1] == pytest.approx(before.iloc[1, 1])
 
 
 def test_qchem_and_fchk(tmp_path):
