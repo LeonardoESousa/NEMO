@@ -112,6 +112,7 @@ def _nacs(block, minimum, spin, energies, mu, rotation):
 
 
 def _soc(text, ns, nt):
+    convention = parser._soc_convention(text)
     h = np.full((ns, nt, 3), np.nan, complex)
     pattern = (r"SOC between the (singlet ground|S\d+) state and excited triplet "
                r"states \(ms=(-?\d)\):\s*\n((?:\s*T\d+\(ms=[^\n]+\n)+)")
@@ -125,7 +126,8 @@ def _soc(text, ns, nt):
             legacy = i == 0 and ms == "-1" and label.endswith("(ms=1)")
             if unit != "cm-1" or not (legacy or label.endswith(f"(ms={ms})")):
                 raise ValueError("Unexpected SOC components")
-            h[i, j, int(ms)] = complex(float(real), float(sign+imag.rstrip("i")))*CM
+            raw = parser._soc_number(real, sign, imag)
+            h[i, j, int(ms)] = parser._align_soc(raw, convention, int(ms), i == 0)*CM
     if not np.isfinite(h).all():
         raise ValueError("Missing signed SOC components")
     if not np.allclose(h[:, :, 1], -h[:, :, -1].conj(), atol=2e-6*CM):
