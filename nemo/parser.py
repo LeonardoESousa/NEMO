@@ -1178,8 +1178,50 @@ def pega_dipolos(file, ind, frase, state):
 
 #########################################################################################
 
+def _soc_convention(block):
+    """Only enable for one-electron TDA builds checked against TDA amplitudes."""
+    if "TDDFT/TDA Excitation Energies" not in block:
+        return None
+    if not re.search(r"^\s*calc_soc\s*=?\s*(?:true|1)\b", block, re.I | re.M):
+        return None
+    version = re.search(r"Q-Chem\s+(\d+\.\d+\.\d+)\s+for\b", block)
+    if version:
+        if version[1] in {"5.2.2", "5.3.1", "5.4.2"}:
+            return 5
+        if version[1] in {"6.0.2", "6.2.0", "6.3.0", "6.4.0"}:
+            return 6
+    return None
+
+
+def _align_soc(value, convention, ms, ground):
+    """Map printed <S|Hso|T,ms> to the STS_MOM transition-density convention.
+
+    In 6.x the excited block has opposite sign to the ground block.
+    In 5.x the transverse components also use the conjugate representation
+    and the ground ms=-1 row has an additional minus sign. Use the block
+    header for ms, since some builds mislabel individual ground rows.
+    """
+    if convention == 6:
+        return value if ground else -value
+    if convention == 5:
+        if ground and ms == -1:
+            return -value.conjugate()
+        if ground or ms != 0:
+            return value.conjugate()
+    return value
+
+
+def _soc_number(real, sign, imag):
+    """Parse e.g. '(-1.0) + (-2.0i)' or '-(-1.0) - 2.0i'."""
+    def number(token):
+        token = token.replace("(", "").replace(")", "").rstrip("i")
+        return float(token.replace("--", "+").replace("+-", "-")
+                     .replace("-+", "-").replace("++", "+"))
+    return complex(number(real), number(sign + imag))
+
+
 ##CALCULATES TRANSITION DIPOLE MOMENTS FOR Tn TO S0 TRANSITIONS##########################
-def moment(file, ess, ets, e_s0, dipss, dipts, n_triplet):
+def moment(file, ess, ets, e_s0, dipss, dipts, n_triplet, convention=None):
     # Conversion factor between a.u. = e*bohr to SI
     conversion = 8.4783533e-30
     ess = np.array(ess)
@@ -1191,14 +1233,12 @@ def moment(file, ess, ets, e_s0, dipss, dipts, n_triplet):
     dipts = dipts[:len(ets), :]
     moments = []
     for mqn in ["1", "-1", "0"]:
-        socst1 = soc_t1(file, mqn, n_triplet)
-        socss0 = soc_s0(file, mqn)
+        # soc_s0 returns <T|H|S0>. Align both raw S-to-T blocks before
+        # forming the coherent sum. The dipoles in these tables are real.
+        excited = _align_soc(soc_t1(file, mqn, n_triplet), convention, int(mqn), False)
+        socss0 = _align_soc(soc_s0(file, mqn).conj(), convention, int(mqn), True)
         socss0 = socss0[:len(ets), :]
-        socst1 = np.vstack((socss0[n_triplet, :], socst1))
-        # Conjugate to get <S0|H|T1>
-        socst1[0] = socst1[0].conjugate()
-        # Now conjugate socst1
-        socst1 = socst1.conjugate()
+        socst1 = np.vstack((socss0[n_triplet, :], excited))
         socst1 = socst1[:len(ess), :]
         if (len(socss0) != len(ets) or len(dipts) != len(ets)
                 or len(socst1) != len(ess) or len(dipss) != len(ess)):
@@ -1231,6 +1271,8 @@ def _state_numbers(file, spin):
 
 
 def phosph_osc(file, n_state, singlets, triplets, e_s0=0):
+    with open("Geometries/" + file, encoding="utf-8") as stream:
+        convention = _soc_convention(stream.read().split("Have a nice day", 1)[0])
     zero = ["0"]
     zero.extend(_state_numbers(file, "Singlet")[:len(singlets)])
     triplet_states = _state_numbers(file, "Triplet")[:n_state]
@@ -1262,6 +1304,7 @@ def phosph_osc(file, n_state, singlets, triplets, e_s0=0):
             ground_dipoles,
             triplet_dipoles,
             n_triplet,
+            convention,
         )
         total_moments.append(moments)
     total_moments = np.array(total_moments)
@@ -1335,27 +1378,7 @@ def soc_s0(file, mqn):
             elif read:
                 if "T" in line and "Total" not in line:
                     line = line.split()
-                    real_part = (
-                        line[1].replace("(", "").replace(")", "").replace("i", "")
-                    )
-                    real_part = float(
-                        real_part.replace("--", "+")
-                        .replace("+-", "-")
-                        .replace("-+", "-")
-                        .replace("++", "+")
-                    )
-                    img_part = line[2] + line[3].replace("(", "").replace(
-                        ")", ""
-                    ).replace("i", "")
-                    img_part = float(
-                        img_part.replace("--", "+")
-                        .replace("+-", "-")
-                        .replace("-+", "-")
-                        .replace("++", "+")
-                    )
-                    complex_soc = real_part + img_part * 1j
-                    # Qchem gives <S0|H|Tn>. We need to conjugate to get <Tn|H|S0>
-                    complex_soc = complex_soc.conjugate()
+                    complex_soc = _soc_number(*line[1:4]).conjugate()
                     socs = np.vstack((socs, np.array([complex_soc])))
                 else:
                     read = False
@@ -1379,26 +1402,7 @@ def soc_t1(file, mqn, n_triplet):
             elif read:
                 if "T" + str(n_triplet + 1) + "(ms=" + mqn in line:
                     line = line.split()
-                    real_part = (
-                        line[1].replace("(", "").replace(")", "").replace("i", "")
-                    )
-                    real_part = float(
-                        real_part.replace("--", "+")
-                        .replace("+-", "-")
-                        .replace("-+", "-")
-                        .replace("++", "+")
-                    )
-                    img_part = line[2] + line[3].replace("(", "").replace(
-                        ")", ""
-                    ).replace("i", "")
-                    img_part = float(
-                        img_part.replace("--", "+")
-                        .replace("+-", "-")
-                        .replace("-+", "-")
-                        .replace("++", "+")
-                    )
-                    # Qchem gives <Sn|H|Tn>. No need to conjugate.
-                    complex_soc = real_part + img_part * 1j
+                    complex_soc = _soc_number(*line[1:4])
                     socs = np.vstack((socs, np.array([complex_soc])))
     socs = socs[1:, :]
     return socs * 0.12398 / 1000
