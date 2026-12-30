@@ -64,9 +64,20 @@ def test_weighted_bandwidth_adds_common_variance_and_ignores_dark_outlier():
 
 
 @pytest.mark.parametrize("coupling", [0j, 0.01j])
-def test_nonresonant_phosphorescence_borrows_singlet_intensity(monkeypatch, coupling):
+def test_nonresonant_phosphorescence_borrows_singlet_intensity(tmp_path, monkeypatch, coupling):
     # twocalc_rot uses perturbative phosphorescence; test its weak-SOC limit,
     # not the exact-resonance formula of a diagonalization-based implementation.
+    # The parser now determines the SOC convention from the vacuum log header.
+    # Supply a minimal Q-Chem 6.3 TDA log; the numerical matrices below are mocked.
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "Geometries").mkdir()
+    (tmp_path / "Geometries" / "mock.log").write_text(
+        "Q-Chem 6.3.0 for Intel\n"
+        "calc_soc true\n"
+        "TDDFT/TDA Excitation Energies\n"
+        "Have a nice day\n",
+        encoding="utf-8",
+    )
     monkeypatch.setattr(parser, "_state_numbers",
                         lambda file, spin: ["1"] if spin == "Singlet" else ["2"])
     def dipoles(file, ids, table, root):
