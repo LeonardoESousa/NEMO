@@ -1,46 +1,11 @@
 """Experimental Q-Chem TDA sum-over-states Herzberg-Teller operators."""
 import re
+import warnings
 import numpy as np
 from . import parser
-from .fc_input import HA, CM, sp_rotation
+from .fc_input import HA, sp_rotation
+from .soc import CM, _dipoles, _soc, dipole_matrix, mixing_energies, solve
 from .vibronic import BOHR, SCALE
-
-
-def _rows(text, header):
-    """Read the numeric rows of one STS_MOM table."""
-    section = text.partition(header)[2]
-    started = False
-    for line in section.splitlines()[1:]:
-        fields = line.split()
-        if fields and fields[0].isdigit():
-            started = True
-            yield fields
-        elif started or (fields and not line.startswith(" ")):
-            break
-
-
-def _dipoles(text, data, spin, *, reference=True):
-    ids = [idx for idx, label in zip(data["indices"], data["spins"]) if label == spin]
-    singlet = spin == "Singlet"
-    if singlet:
-        ids.insert(0, 0)
-    if len(ids) <= int(singlet):
-        raise ValueError(f"No {spin} roots in TDA job")
-    mu = np.full((len(ids), len(ids), 3), np.nan)
-    if singlet:
-        mu[0, 1:] = mu[1:, 0] = data["tdm_singlets"]
-    if reference:
-        for label in ([spin+" Excited", "Ground"] if singlet else [spin+" Excited"]):
-            for row in _rows(text, "Electron Dipole Moments of "+label+" State"):
-                i = ids.index(int(row[0]))
-                mu[i, i] = row[1:4]
-    for label in ([spin, "Ground and "+spin] if singlet else [spin]):
-        for row in _rows(text, "Transition Moments Between "+label+" Excited States"):
-            i, j = (ids.index(int(v)) for v in row[:2])
-            mu[i, j] = mu[j, i] = row[2:5]
-    if reference and not np.isfinite(mu).all():
-        raise ValueError(f"Incomplete {spin} STS_MOM tables")
-    return mu
 
 
 def _phases(mu, other):
@@ -111,30 +76,6 @@ def _nacs(block, minimum, spin, energies, mu, rotation):
     return d
 
 
-def _soc(text, ns, nt):
-    convention = parser._soc_convention(text)
-    h = np.full((ns, nt, 3), np.nan, complex)
-    pattern = (r"SOC between the (singlet ground|S\d+) state and excited triplet "
-               r"states \(ms=(-?\d)\):\s*\n((?:\s*T\d+\(ms=[^\n]+\n)+)")
-    for state, ms, rows in re.findall(pattern, text):
-        i = 0 if state == "singlet ground" else int(state[1:])
-        for row in rows.strip().splitlines():
-            label, real, sign, imag, unit = row.split()
-            j = int(label[1:].split("(")[0])-1
-            # Older versions repeat ms=1 on the S0/ms=-1 rows. Use the
-            # block header and verify the time-reversal relation below.
-            legacy = i == 0 and ms == "-1" and label.endswith("(ms=1)")
-            if unit != "cm-1" or not (legacy or label.endswith(f"(ms={ms})")):
-                raise ValueError("Unexpected SOC components")
-            raw = parser._soc_number(real, sign, imag)
-            h[i, j, int(ms)] = parser._align_soc(raw, convention, int(ms), i == 0)*CM
-    if not np.isfinite(h).all():
-        raise ValueError("Missing signed SOC components")
-    if not np.allclose(h[:, :, 1], -h[:, :, -1].conj(), atol=2e-6*CM):
-        raise ValueError("Inconsistent SOC spin components")
-    return h
-
-
 def _gradient(v, left, right):
     """<di|V|j> + <i|V|dj>, d[m,i,k] = <m|partial_k i>."""
     return (np.einsum("mik,mja->ijak", left, v)
@@ -157,7 +98,50 @@ def _phosph(es, et, s, t, h, ds, dt, dh):
     return value.ravel(), grad.reshape(9, -1)
 
 
-def read(text, minimum, state, targets):
+def _mixed_phosph(es, et, s, t, h, ds, dt, dh):
+    """T1 dipole and parallel-transport derivative at fixed spin-free energies.
+
+    Differentiate the ground state and the three-dimensional T1 subspace,
+    never individual rotations inside that manifold. The NAC approximation
+    to the electronic operators is the same as for perturbative HT.
+    """
+    levels, u = solve(es, et, h)
+    ns, n = len(s), len(u)
+    target = np.arange(ns, ns+3)
+    basis = np.r_[0, target]
+    mu = dipole_matrix(s, t)
+    mixed = np.einsum("ia,ijx,jb->abx", u.conj(), mu, u, optimize=True)
+
+    # Matrix elements of dH between all eigenstates and four selected columns.
+    def rotate(left, tensor, right):
+        return np.einsum("ia,ijq,jb->abq", left.conj(), tensor, right, optimize=True)
+
+    block = dh.reshape(ns, n-ns, -1)
+    response = (rotate(u[:ns], block, u[ns:, basis])
+                + rotate(u[ns:], block.conj().swapaxes(0, 1), u[:ns, basis]))
+    gaps = levels[basis][None, :] - levels[:, None]
+    external = np.ones_like(gaps, dtype=bool)
+    external[0, 0] = False
+    external[target, 1:] = False
+    # In a remaining exact degeneracy the individual parent derivative is
+    # undefined. Use parallel transport of the entire degenerate space.
+    degenerate = abs(gaps) <= 64*np.finfo(float).eps*max(abs(levels))
+    if np.any(external & degenerate):
+        warnings.warn("Degenerate SOC subspaces: HT omits rotations within the exact degeneracy")
+    active = external & ~degenerate
+    response[~active] = 0
+    response[active] /= gaps[active, None]
+
+    # <dg|mu|T> + <g|mu|dT> + <g|dmu|T>. Keep m fixed in the triplet dipoles.
+    grad = np.einsum("iq,ibx->xbq", response[:, 0].conj(), mixed[:, target])
+    grad += np.einsum("ix,ibq->xbq", mixed[0], response[:, 1:])
+    for rows, tensor in [(slice(ns), ds)] + [(slice(ns+m, n, 3), dt) for m in range(3)]:
+        grad += np.einsum("i,ijxq,jb->xbq", u[rows, 0].conj(), tensor,
+                          u[rows][:, target], optimize=True)
+    return mixed[0, target].T.ravel(), grad.reshape(9, -1)
+
+
+def read(text, minimum, state, targets, *, diagonalize_soc=False, retained=None):
     """Return local operators in atomic dipole units or eV per sqrt(amu) Å."""
     blocks = text.split("Have a nice day")[:-1]
     triplet = state == "T1"
@@ -182,7 +166,19 @@ def read(text, minimum, state, targets):
     dh = _gradient(h, de, du)
     ops = {"isc": (h[1, 0], dh[1, 0]), "ground": (h[0, 0], dh[0, 0])}
     if "S0" in targets:
-        ops["mu"] = _phosph(es, et, s, t, h, ds, _gradient(t, du, du), dh)
+        dt = _gradient(t, du, du)
+        if diagonalize_soc:
+            if parser._soc_convention(first) is None:
+                raise ValueError("SOC diagonalization requires a validated TDA SOC convention")
+            # Match the Condon state space after vacuum/PCM truncation. The
+            # electronic gradients above still use all available NAC roots.
+            n, m = retained if retained is not None else (len(es), len(et))
+            es, et = mixing_energies(first, data, es[:n], et[:m])
+            ns = n+1
+            ops["mu"] = _mixed_phosph(es, et, s[:ns, :ns], t[:m, :m], h[:ns, :m],
+                                      ds[:ns, :ns], dt[:m, :m], dh[:ns, :m])
+        else:
+            ops["mu"] = _phosph(es, et, s, t, h, ds, dt, dh)
     return ops
 
 

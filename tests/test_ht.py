@@ -102,3 +102,43 @@ def test_phosphorescence_product_rule():
     ds, dt = ds[..., 0], dt[..., 0]
     np.testing.assert_allclose(value, moment(0))
     np.testing.assert_allclose(grad[:, 0], (moment(1e-6)-moment(-1e-6))/2e-6, atol=1e-8)
+
+
+def test_mixed_phosph_derivative_near_crossing():
+    """Compare with displaced, subspace-aligned eigenvectors at fixed gaps."""
+    from nemo import soc
+    rng = np.random.default_rng(42)
+    es, et = [2.00001, 3.], [2., 3.5]
+    def symmetric(n):
+        a = rng.normal(size=(n, n, 3))
+        return a+a.swapaxes(0, 1)
+
+    s, t = symmetric(3), symmetric(2)
+    ds, dt = symmetric(3), symmetric(2)
+    h, dh = [1e-3*(rng.normal(size=(3, 2, 3))+1j*rng.normal(size=(3, 2, 3)))
+             for _ in range(2)]
+    val, grad = ht._mixed_phosph(es, et, s, t, h, ds[..., None], dt[..., None], dh[..., None])
+    _, ref = soc.solve(es, et, h)
+
+    def displaced(x):
+        _, u = soc.solve(es, et, h+x*dh)
+        for block in (slice(0, 1), slice(3, 6)):
+            left, _, right = np.linalg.svd(u[:, block].conj().T @ ref[:, block])
+            u[:, block] = u[:, block] @ left @ right
+        mu = soc.dipole_matrix(s+x*ds, t+x*dt)
+        return np.einsum("i,ija,jk->ak", u[:, 0].conj(), mu, u[:, 3:6]).ravel()
+
+    np.testing.assert_allclose(val, displaced(0), atol=1e-13)
+    step = 1e-5
+    np.testing.assert_allclose(grad[:, 0], (displaced(step)-displaced(-step))/(2*step), atol=2e-7)
+
+
+def test_mixed_phosph_exact_resonance():
+    s = np.zeros((2, 2, 3))
+    s[0, 1, 0] = s[1, 0, 0] = 1.
+    t = np.zeros((1, 1, 3))
+    h = np.zeros((2, 1, 3), complex)
+    h[1, 0, 0] = .001j
+    val, grad = ht._mixed_phosph([2.], [2.], s, t, h, s[..., None], t[..., None], h[..., None])
+    assert np.vdot(val, val).real == pytest.approx(.5)
+    np.testing.assert_allclose(grad[:, 0], val, atol=1e-12)

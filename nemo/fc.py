@@ -45,7 +45,8 @@ def pair_data(a, b, frames, minima, totals, dt, width):
 
 
 def build(inputs, temperature=300., width=.015, dt=.10, correction="both",
-          nac="auto", directory=".", prefix="FC", references=None, *, model="zp", ht=False, rotors="harmonic"):
+          nac="auto", directory=".", prefix="FC", references=None, *, model="zp", ht=False, rotors="harmonic",
+          diagonalize_soc=False):
     """Generate LX files from a mapping of state to (frequency, SP).
 
     Width is residual sigma in eV and dt is in fs. Model 'zp' fits both SP
@@ -54,6 +55,8 @@ def build(inputs, temperature=300., width=.015, dt=.10, correction="both",
     With zp, rotors="coupled" matches thermal rotor variances and
     rotors="methyl" treats methyl groups as independent quantum rotors.
     ht=True adds experimental TDA sum-over-states linear operators.
+    diagonalize_soc=True uses spin-mixed T1 radiative moments and, with
+    ht=True, their analytic response at fixed spin-free energies.
     """
     if model not in ("zp", "cartesian"):
         raise ValueError("Choose zp or cartesian for the FC model")
@@ -103,12 +106,17 @@ def build(inputs, temperature=300., width=.015, dt=.10, correction="both",
         totals[state] = (references[state]*HA if references and state in references
                          else reference(text))
         frame = analysis.gather_data(state, save=False, filename=str(Path(sp).resolve()),
-                                     correction=correction, kbt=kbt)
+                                     correction=correction, kbt=kbt, diagonalize_soc=diagonalize_soc)
         if state != "S0" and "e_"+state.lower() not in frame:
             raise ValueError(f"{state} is missing from {sp}")
         frames[state] = frame
         if ht and (state == "T1" or {"S0", "S1"} <= inputs.keys()):
-            local[state] = herzberg.read(text, minimum, state, inputs)
+            options = {}
+            if diagonalize_soc and state == "T1":
+                options["diagonalize_soc"] = True
+                options["retained"] = tuple(len(frame.filter(regex=f"^e_{spin}[0-9]+$").columns)
+                                            for spin in "st")
+            local[state] = herzberg.read(text, minimum, state, inputs, **options)
             if state in methyl:
                 angular[state] = {key: g @ part.tangent for key, (_, g) in local[state].items()}
                 local[state] = {key: (c, g @ part.bath) for key, (c, g) in local[state].items()}
@@ -209,7 +217,7 @@ def build(inputs, temperature=300., width=.015, dt=.10, correction="both",
     return paths
 
 
-def menu(correction):
+def menu(correction, *, diagonalize_soc=False):
     inputs, references = {}, {}
     print("Use matched SP methods and atom ordering. S1 and T1 refer to vacuum root 1.")
     for state in ("S0", "S1", "T1"):
@@ -238,4 +246,5 @@ def menu(correction):
     dt = float(input("Time step in fs [0.10]: ") or .10)
     prefix = input("File prefix [FC]: ").strip() or "FC"
     return build(inputs, temperature, width, dt, correction, nac, prefix=prefix,
-                 references=references, model="zp" if ht else model, ht=ht, rotors=rotors)
+                 references=references, model="zp" if ht else model, ht=ht, rotors=rotors,
+                 diagonalize_soc=diagonalize_soc)
