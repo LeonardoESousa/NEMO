@@ -39,12 +39,40 @@ and the total weight in its three-dimensional subspace. At strong mixing,
 individual parent labels can be ambiguous. Intensity borrowing stays finite
 when the spin-free gap vanishes.
 
-Triplet files store `diagonalized_soc=1` and the spin-summed `osce_tN`
-strengths. Emission rates average the three sublevels once. Stored
-strengths use the spin-free reference gap for Nemo's photon energy
-rescaling. Changing solvent after gathering reorders the parents and
-updates the photon energies but does not rediagonalize the Hamiltonian.
-Singlet spectra and kinetic populations retain their original definitions.
+## Solvent response
+
+New complete TDA files retain vacuum strengths plus a mix_v1 column with
+the energies, dipoles and signed SOC blocks (base64 of zlib-compressed
+little-endian complex128 arrays). Older ensembles and explicit legacy
+reorganization retain the previous optical model. Re-gather original logs
+to enable mixing. ESA and kinetic state labels remain spin-free.
+
+For absorption the frozen slow field is that of S0. For emission the
+source is the spin-free parent selected by equilibrium solvent ordering.
+Set q_i = sqrt(chi_i) times the unit permanent dipole change, q_0 = 0.
+At fixed source p the diagonal relative to S0 is
+
+    E_i + static*(gamma_0 - gamma_i) - optical*chi_i
+        - 2*(static - optical)*dot(q_i, q_p)
+
+This follows by adding (static - optical)*|q_i - q_p|² to each equilibrium
+energy and subtracting the S0 energy in the same field. Diagonalize once
+per geometry and source. Transform the dipoles and compute strengths at
+the new gaps. The triplet band uses the mean gap and summed strengths,
+with one factor of 1/3 in emission. Absorption reports singlet parent bands.
+
+Use nemo.soc.optical_states(row, static, optical, "t1") with Nemo alpha
+values. The singlet (including S0) and triplet tables contain gap in eV,
+oscillator strength, relative chi and absolute gamma. For parent weights
+w from the squared eigenvector coefficients, gamma is the expectation
+of the diagonal linear energy coefficient. Mixed chi is the squared norm
+of the weighted q relative to the mixed ground state. It controls solvent
+broadening. The eigenvalues already include the solvent shift.
+
+This approximation omits off-diagonal solvent potentials and feedback
+of mixing on the frozen field. Exact mixed-state PCM would require
+additional density information. Strong mixing can make parent labels
+ambiguous. Diagnostics below use the original vacuum job.
 
 ## Assessing ISC
 
