@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import brentq
 import nemo.tools
+from . import soc as spin_orbit
 import nemo.parser
 import nemo.eom
 
@@ -256,7 +257,7 @@ get_phosph_osc = {'tddft': nemo.parser.phosph_osc, 'eom-ccsd': nemo.eom.phosph_o
 
 
 def _build_gather_dataframe(initial, files, total_states, calculation_type, eps_i, nr_i,
-                            correction="both"):
+                            correction="both", diagonalize_soc=False):
     """Build the gather_data dataframe from parsed log-file data."""
     formats = {}
     n_state = int(initial[1:]) - 1
@@ -340,12 +341,17 @@ def _build_gather_dataframe(initial, files, total_states, calculation_type, eps_
         except IndexError:
             pass
     else:
+        if diagonalize_soc:
+            if calculation_type != "tddft":
+                raise ValueError("SOC diagonalization requires Q-Chem TDA logs")
+            data["diagonalized_soc"] = 1
+            formats["diagonalized_soc"] = "{:d}"
         oscs = get_osc_phosph(
             files,
             singlets,
             triplets,
             total_states,
-            get_phosph_osc[calculation_type],
+            spin_orbit.phosph_osc if diagonalize_soc else get_phosph_osc[calculation_type],
         )
 
         for i in range(oscs.shape[1]):
@@ -397,7 +403,7 @@ def _build_gather_dataframe(initial, files, total_states, calculation_type, eps_
 
 
 ###SAVES ENSEMBLE DATA#################################################################
-def gather_data(initial, save=True, filename=None, source_dir=None, *, correction="both"):
+def gather_data(initial, save=True, filename=None, source_dir=None, *, correction="both", diagonalize_soc=False):
     if correction not in nemo.parser.PCM_CORRECTIONS:
         raise ValueError("PCM correction must be 'both' or 'ss'.")
     kbt = nemo.tools.detect_sigma()
@@ -415,7 +421,7 @@ def gather_data(initial, save=True, filename=None, source_dir=None, *, correctio
             calculation_type,
             eps_i,
             nr_i,
-            correction=correction,
+            correction=correction, diagonalize_soc=diagonalize_soc,
         )
     else:
         log_path = _resolve_log_file(filename, source_dir=source_dir)
@@ -434,7 +440,7 @@ def gather_data(initial, save=True, filename=None, source_dir=None, *, correctio
                 calculation_type,
                 eps_i,
                 nr_i,
-                correction=correction,
+                correction=correction, diagonalize_soc=diagonalize_soc,
             )
 
     arquivo = output_name
@@ -697,9 +703,12 @@ def pair_reorganization(chi_i, chi_f, mu_i, mu_f, alphaopt, alphast):
 
 ###CALCULATES ISC AND EMISSION RATES & SPECTRA#########################################
 def rates(initial, dielec, data=None, ensemble_average=False, detailed=False, *,
-          correction="both", legacy_reorganization=False, radiative_only=False):
+          correction="both", legacy_reorganization=False, radiative_only=False,
+          diagonalize_soc=False):
+    if data is not None and diagonalize_soc:
+        raise ValueError("Select SOC diagonalization when gathering the original logs")
     if data is None:
-        data = gather_data(initial, save=True, correction=correction)
+        data = gather_data(initial, save=True, correction=correction, diagonalize_soc=diagonalize_soc)
         kbt = nemo.tools.detect_sigma()
     else:
         kbt = data["kbT"][0]
