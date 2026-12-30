@@ -12,7 +12,7 @@
 
 Fluorescence, phosphorescence and intersystem crossing (ISC) rate calculations. Absorption, fluorescence and phosphorescence spectrum simulations. Förster radius and singlet exciton diffusion length estimates. Interfaces with the QChem package. 
 
-[Optional SOC diagonalization for phosphorescence](SOC.md) uses `nemo --diagonalize-soc`.
+[TDA phosphorescence uses SOC diagonalization by default. See input requirements and ISC diagnostics.](SOC.md)
 
 <img src="Tutorial/logo.png" alt="Alt Text" width="2000">
 

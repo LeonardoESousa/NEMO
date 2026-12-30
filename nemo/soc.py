@@ -73,6 +73,45 @@ def _soc(text, ns, nt):
     return h
 
 
+def triplet_soc(text, nt):
+    """Signed <Ti,m|Hso|Tj,n> in eV. Order each root as 0,+1,-1.
+
+    Q-Chem prints only i<j and the six nonzero spin pairs. Checkpoint
+    reconstructions fix the relative convention with respect to _soc.
+    """
+    convention = parser._soc_convention(text)
+    if convention is None:
+        raise ValueError("Triplet SOC requires a validated Q-Chem TDA CALC_SOC=TRUE convention")
+    matrix = np.zeros((nt, 3, nt, 3), complex)
+    seen = set()
+    pattern = (r"SOC between the T(\d+) \(ms=(-?\d)\) state and excited triplet "
+               r"states \(ms=(-?\d)\):\s*\n((?:\s*T\d+\(ms=[^\n]+\n)+)")
+    for root, ma, mb, rows in re.findall(pattern, text):
+        i, a, b = int(root)-1, int(ma), int(mb)
+        for row in rows.strip().splitlines():
+            label, real, sign, imag, unit = row.split()
+            j = int(label[1:].split("(")[0])-1
+            key = i, a, j, b
+            if (not 0 <= i < j < nt or key in seen or unit != "cm-1"
+                    or not label.endswith(f"(ms={mb})")):
+                raise ValueError(f"Unexpected triplet SOC entry {key}")
+            seen.add(key)
+            raw = parser._soc_number(real, sign, imag)
+            if convention == 6:
+                value = -raw
+            else:
+                value = raw.conjugate()
+                if {a, b} == {0, 1}:
+                    value = -value
+            matrix[i, a, j, b] = value*CM
+            matrix[j, b, i, a] = value.conjugate()*CM
+    expected = {(i, a, j, b) for i in range(nt) for j in range(i+1, nt)
+                for a, b in ((0, 1), (0, -1), (1, 0), (-1, 0), (1, 1), (-1, -1))}
+    if seen != expected:
+        raise ValueError("Incomplete signed triplet-triplet SOC matrix")
+    return matrix.reshape(3*nt, 3*nt)
+
+
 def mixing_energies(text, data, singlets, triplets):
     """Recover sub-0.1 meV splittings when Q-Chem prints total energies.
 
@@ -92,11 +131,11 @@ def mixing_energies(text, data, singlets, triplets):
     return singlets, triplets
 
 
-def solve(es, et, coupling):
+def solve(es, et, coupling, tt):
     """Energies in eV, coupling[s,t,m] = <S_s|Hso|T_t,m>, including S0.
 
     Return columns in parent order. Triplet columns span a manifold, with
-    no individual m assignment after mixing. Only S-T blocks are available.
+    no individual m assignment after mixing. tt is ordered by root then m.
     """
     ns, nt = len(es)+1, len(et)
     energy = np.r_[0., es, np.repeat(et, 3)]
@@ -107,6 +146,10 @@ def solve(es, et, coupling):
     matrix = np.diag(energy.astype(complex))
     matrix[:ns, ns:] = coupling.reshape(ns, -1)
     matrix[ns:, :ns] = matrix[:ns, ns:].conj().T
+    if (tt.shape != (3*nt, 3*nt) or not np.isfinite(tt).all()
+            or not np.allclose(tt, tt.conj().T, atol=1e-14, rtol=0)):
+        raise ValueError("Invalid triplet-triplet SOC matrix")
+    matrix[ns:, ns:] += tt
     levels, u = np.linalg.eigh(matrix)
     # Maximize total parent weight globally, with three slots per triplet.
     # Pin the physical ground state. Never count the same eigenstate twice.
@@ -132,6 +175,65 @@ def dipole_matrix(s, t):
     return mu
 
 
+def diagnostics(filename):
+    """Report parent-resolved mixing in the first TDA job, before solvation.
+
+    Each row corresponds to one mixed state. Triplets have three rows,
+    sorted within their assigned parent, not labeled by spin projection.
+    No shift is applied to the spin-free gaps in the ISC rate expression.
+    """
+    import pandas as pd
+
+    text = Path(filename).read_text(encoding="utf-8").split("Have a nice day", 1)[0]
+    data = parser.parse_block(text)
+    es, et = mixing_energies(text, data, data["singlets"], data["triplets"])
+    ns, nt = len(es)+1, len(et)
+    tt = triplet_soc(text, nt)
+    levels, u = solve(es, et, _soc(text, ns, nt), tt)
+    rows = []
+    for i, energy in enumerate(np.r_[0., es, et]):
+        first = i if i < ns else ns+3*(i-ns)
+        block = slice(first, first+(1 if i < ns else 3))
+        parent = f"S{i}" if i < ns else f"T{i-ns+1}"
+        for j in np.argsort(levels[block])+first:
+            gap = levels[j]-levels[0]
+            rows.append((parent, energy, gap, gap-energy,
+                         np.sum(abs(u[block, j])**2), np.sum(abs(u[:ns, j])**2)))
+    return pd.DataFrame(rows, columns=["parent", "spin_free_eV", "mixed_eV", "shift_eV",
+                                       "parent_weight", "singlet_weight"])
+
+
+def isc_diagnostics(filename, singlet=1):
+    """Compare spin-free and triplet-only dressed ISC channels at one geometry.
+
+    The S-T operator remains off-diagonal. In each direction the same
+    sublevel matrix elements enter the golden rule. No line shape,
+    populations, solvent correction or thermal averaging is applied here.
+    """
+    import pandas as pd
+
+    text = Path(filename).read_text(encoding="utf-8").split("Have a nice day", 1)[0]
+    data = parser.parse_block(text)
+    es, et = mixing_energies(text, data, data["singlets"], data["triplets"])
+    ns, nt = len(es)+1, len(et)
+    if not 0 <= singlet < ns:
+        raise ValueError("Singlet index outside the TDA state space")
+    tt = triplet_soc(text, nt)
+    st = _soc(text, ns, nt)[singlet].ravel()
+    levels, u = np.linalg.eigh(np.diag(np.repeat(et, 3))+tt)
+    weight = (abs(u)**2).reshape(nt, 3, 3*nt).sum(axis=1)
+    _, order = linear_sum_assignment(weight.repeat(3, axis=0), maximize=True)
+    initial = np.r_[0., es][singlet]
+    dressed = st @ u
+    rows = []
+    for i, energy in enumerate(et):
+        for j in sorted(order[3*i:3*i+3]):
+            rows.append((f"T{i+1}", initial-energy, initial-levels[j], weight[i, j],
+                         np.sum(abs(st[3*i:3*i+3])**2), abs(dressed[j])**2))
+    return pd.DataFrame(rows, columns=["parent", "gap_eV", "dressed_gap_eV", "parent_weight",
+                                       "parent_soc2_eV2", "sublevel_soc2_eV2"])
+
+
 def phosph_osc(file, n_state, singlets, triplets):
     """Spin-summed strengths at spin-free gaps for Nemo's photon energy rescaling."""
     text = (Path("Geometries") / file).read_text(encoding="utf-8").split("Have a nice day", 1)[0]
@@ -143,7 +245,8 @@ def phosph_osc(file, n_state, singlets, triplets):
     t = _dipoles(text, data, "Triplet")[:nt, :nt]
     hst = _soc(text, len(data["singlets"])+1, len(data["triplets"]))[:ns, :nt]
     es, et = mixing_energies(text, data, singlets, triplets)
-    _, u = solve(es, et, hst)
+    tt = triplet_soc(text, len(data["triplets"]))[:3*nt, :3*nt]
+    _, u = solve(es, et, hst, tt)
     mu = dipole_matrix(s, t)
     amplitudes = np.einsum("i,ija,jk->ka", u[:, 0].conj(), mu, u[:, ns:], optimize=True)
     norm = (abs(amplitudes)**2).reshape(nt, 3, 3).sum(axis=(1, 2))

@@ -1222,6 +1222,7 @@ def _soc_number(real, sign, imag):
 
 ##CALCULATES TRANSITION DIPOLE MOMENTS FOR Tn TO S0 TRANSITIONS##########################
 def moment(file, ess, ets, e_s0, dipss, dipts, n_triplet, convention=None):
+    """First-order reference for legacy callers and weak-coupling tests only."""
     # Conversion factor between a.u. = e*bohr to SI
     conversion = 8.4783533e-30
     ess = np.array(ess)
@@ -1271,46 +1272,10 @@ def _state_numbers(file, spin):
 
 
 def phosph_osc(file, n_state, singlets, triplets, e_s0=0):
-    with open("Geometries/" + file, encoding="utf-8") as stream:
-        convention = _soc_convention(stream.read().split("Have a nice day", 1)[0])
-    zero = ["0"]
-    zero.extend(_state_numbers(file, "Singlet")[:len(singlets)])
-    triplet_states = _state_numbers(file, "Triplet")[:n_state]
-    total_moments = []
-    ground_dipoles = pega_dipolos(
-        file, zero, "Electron Dipole Moments of Ground State", 0
-    )
-    ground_singlet_dipoles = pega_dipolos(
-        file, zero, "Transition Moments Between Ground and Singlet Excited States", 0
-    )
-    ground_dipoles = np.vstack((ground_dipoles, ground_singlet_dipoles))
-    for n_triplet in range(n_state):
-        triplet_dipoles = pega_dipolos(
-            file, triplet_states, "Electron Dipole Moments of Triplet Excited State", n_triplet
-        )
-        triplet_triplet_dipoles = pega_dipolos(
-            file, triplet_states, "Transition Moments Between Triplet Excited States", n_triplet
-        )
-        triplet_dipoles = np.vstack((triplet_dipoles, triplet_triplet_dipoles))
-        # Fixing the order
-        order = np.arange(1, n_state)
-        order = np.insert(order, n_triplet, 0)
-        triplet_dipoles = triplet_dipoles[order, :]
-        moments = moment(
-            file,
-            singlets,
-            triplets,
-            e_s0,
-            ground_dipoles,
-            triplet_dipoles,
-            n_triplet,
-            convention,
-        )
-        total_moments.append(moments)
-    total_moments = np.array(total_moments)
-    term = E_CHARGE * (HBAR_J**2) / (triplets - e_s0)
-    osc_strength = (2 * MASS_E) * total_moments / (3 * term)
-    return osc_strength[np.newaxis, :]
+    """Spin-summed TDA oscillator strengths from the signed SOC Hamiltonian."""
+    from .soc import phosph_osc as diagonalized
+    return diagonalized(file, n_state, np.asarray(singlets)-e_s0, np.asarray(triplets)-e_s0)
+
 
 ##GETS TRANSITION DIPOLE MOMENTS#########################################################
 def pega_oscs(files, initial, nstates=None):
