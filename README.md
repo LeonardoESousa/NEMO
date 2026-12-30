@@ -100,7 +100,14 @@ After a login-node reboot, run option 2 again in the same project with the
 same thread count and batch size. The watcher will reattach to recorded queued
 and running jobs, validate the logs after Slurm reports completion, and submit
 only geometries it has not already submitted. Check `nemo-slurm.log` for status.
-Option 4 stops new submissions without canceling jobs that Slurm has accepted.
+While the watcher runs, edit `limit.lx` in the project directory to a positive
+integer to change the maximum number of queued and running batches. The watcher
+reads it before each new submission (normally polling every 30 seconds).
+Increasing the limit allows more batches to be submitted; decreasing it waits
+until the number of active batches falls below the new limit, without canceling
+any accepted jobs. An invalid or empty value pauses new submissions until corrected.
+Option 4, or removing `limit.lx`, stops new submissions without canceling jobs
+that Slurm has accepted.
 
 Keep the `Geometries/.nemo-slurm` journal, the input files, and the batch
 wrappers unchanged during the run. Jobs launched before enabling this mode
