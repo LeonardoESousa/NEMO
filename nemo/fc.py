@@ -45,7 +45,8 @@ def pair_data(a, b, frames, minima, totals, dt, width):
 
 
 def build(inputs, temperature=300., width=.015, dt=.10, correction="both",
-          nac="auto", directory=".", prefix="FC", references=None, *, model="zp", ht=False, rotors="harmonic"):
+          nac="auto", directory=".", prefix="FC", references=None, *, model="zp", ht=False, rotors="harmonic",
+          ht_dielec=None):
     """Generate LX files from a mapping of state to (frequency, SP).
 
     Width is residual sigma in eV and dt is in fs. Model 'zp' fits both SP
@@ -56,6 +57,8 @@ def build(inputs, temperature=300., width=.015, dt=.10, correction="both",
     ht=True adds experimental TDA sum-over-states linear operators.
     TDA phosphorescence uses spin-mixed T1 radiative moments and, with
     ht=True, their analytic response at fixed spin-free energies.
+    Supply ht_dielec=(epsilon, n) to build optical HT correlations at a
+    specific solvent field. Rebuild that correlation for a different field.
     """
     if model not in ("zp", "cartesian"):
         raise ValueError("Choose zp or cartesian for the FC model")
@@ -111,9 +114,16 @@ def build(inputs, temperature=300., width=.015, dt=.10, correction="both",
         frames[state] = frame
         if ht and (state == "T1" or {"S0", "S1"} <= inputs.keys()):
             options = {}
-            if state == "T1":
+            if state == "T1" or ht_dielec is not None:
                 options["retained"] = tuple(len(frame.filter(regex=f"^e_{spin}[0-9]+$").columns)
                                             for spin in "st")
+                if ht_dielec is not None and "S0" in inputs:
+                    from . import soc, tools
+                    eps, nr = ht_dielec
+                    if not eps >= nr**2 >= 1 or nr < 1:
+                        raise ValueError("Require epsilon >= n² and n >= 1")
+                    field = (tools.get_alpha(eps), tools.get_alpha(nr**2))
+                    options["medium_gaps"] = soc.medium(frame.iloc[0], *field, state.lower())[:2]
             local[state] = herzberg.read(text, minimum, state, inputs, **options)
             if state in methyl:
                 angular[state] = {key: g @ part.tangent for key, (_, g) in local[state].items()}
@@ -178,6 +188,8 @@ def build(inputs, temperature=300., width=.015, dt=.10, correction="both",
             operators = {}
             if ht:
                 operators = herzberg.operators(local, i, f, j, k, minima[i].energy)
+                if "ht_mu" in operators and ht_dielec is not None:
+                    pair["ht_field"] = np.asarray(field)
                 pair["ht_anchor"] = "T1" if "T1" in (i, f) else i
             first = {} if methyl else None
             fc, ic, traces = vib.correlation(
@@ -243,5 +255,10 @@ def menu(correction):
     width = float(input("Residual Gaussian sigma in eV [0.015]: ") or .015)
     dt = float(input("Time step in fs [0.10]: ") or .10)
     prefix = input("File prefix [FC]: ").strip() or "FC"
+    ht_dielec = None
+    if ht and "S0" in inputs:
+        values = input("HT solvent epsilon and n, space separated [vacuum moments]: ").split()
+        if values:
+            ht_dielec = tuple(map(float, values))
     return build(inputs, temperature, width, dt, correction, nac, prefix=prefix,
-                 references=references, model="zp" if ht else model, ht=ht, rotors=rotors)
+                 references=references, model="zp" if ht else model, ht=ht, rotors=rotors, ht_dielec=ht_dielec)

@@ -90,8 +90,8 @@ def _triplet_gradient(tt, du):
     return grad.transpose(0, 2, 1, 3, 4).reshape(3*n, 3*n, -1)
 
 
-def _mixed_phosph(es, et, s, t, h, ds, dt, dh, tt, dtt):
-    """T1 dipole and parallel-transport derivative at fixed spin-free energies.
+def _mixed_phosph(es, et, s, t, h, ds, dt, dh, tt, dtt, *, singlet=False):
+    """S1 or T1 dipole and parallel-transport derivative at fixed spin-free energies.
 
     Differentiate the ground state and the three-dimensional T1 subspace,
     never individual rotations inside that manifold. The NAC approximation
@@ -99,7 +99,7 @@ def _mixed_phosph(es, et, s, t, h, ds, dt, dh, tt, dtt):
     """
     levels, u = solve(es, et, h, tt)
     ns, n = len(s), len(u)
-    target = np.arange(ns, ns+3)
+    target = np.array([1]) if singlet else np.arange(ns, ns+3)
     basis = np.r_[0, target]
     mu = dipole_matrix(s, t)
     mixed = np.einsum("ia,ijx,jb->abx", u.conj(), mu, u, optimize=True)
@@ -131,17 +131,17 @@ def _mixed_phosph(es, et, s, t, h, ds, dt, dh, tt, dtt):
     for rows, tensor in [(slice(ns), ds)] + [(slice(ns+m, n, 3), dt) for m in range(3)]:
         grad += np.einsum("i,ijxq,jb->xbq", u[rows, 0].conj(), tensor,
                           u[rows][:, target], optimize=True)
-    return mixed[0, target].T.ravel(), grad.reshape(9, -1)
+    return mixed[0, target].T.ravel(), grad.reshape(3*len(target), -1)
 
 
-def read(text, minimum, state, targets, *, retained=None):
+def read(text, minimum, state, targets, *, retained=None, medium_gaps=None):
     """Return local operators in atomic dipole units or eV per sqrt(amu) Å."""
     blocks = text.split("Have a nice day")[:-1]
     triplet = state == "T1"
-    if len(blocks) < 3 + int(triplet):
+    if len(blocks) < 3 + int(triplet or medium_gaps is not None):
         raise ValueError(f"{state} HT needs completed vacuum, PCM and same-spin NAC jobs")
     first = blocks[0]
-    for block in [first, *blocks[2:3+int(triplet)]]:
+    for block in [first, *blocks[2:3+int(triplet or medium_gaps is not None)]]:
         if "TDDFT/TDA Excitation Energies" not in block or re.search(
                 r"^\s*solvent_method\s*=?\s*pcm", block, re.M | re.I):
             raise ValueError("HT requires vacuum TDA for SOC, moments and NACs")
@@ -151,7 +151,7 @@ def read(text, minimum, state, targets, *, retained=None):
     s = _dipoles(first, data, "Singlet")
     de = _nacs(blocks[2], minimum, "Singlet", es, s, r)
     ds = _gradient(s, de, de)
-    if not triplet:
+    if not triplet and medium_gaps is None:
         return {"mu": (s[0, 1], ds[0, 1])}
     t = _dipoles(first, data, "Triplet")
     du = _nacs(blocks[3], minimum, "Triplet", et, t, r)
@@ -166,11 +166,13 @@ def read(text, minimum, state, targets, *, retained=None):
         # electronic gradients above still use all available NAC roots.
         n, m = retained if retained is not None else (len(es), len(et))
         es, et = mixing_energies(first, data, es[:n], et[:m])
+        if medium_gaps is not None:
+            es, et = medium_gaps
         ns = n+1
         ops["mu"] = _mixed_phosph(es, et, s[:ns, :ns], t[:m, :m], h[:ns, :m],
                                   ds[:ns, :ns], dt[:m, :m], dh[:ns, :m],
-                                  tt[:3*m, :3*m], dtt[:3*m, :3*m])
-    return ops
+                                  tt[:3*m, :3*m], dtt[:3*m, :3*m], singlet=not triplet)
+    return ops if triplet else {"mu": ops["mu"]}
 
 
 def operators(local, i, f, j, k, energy):

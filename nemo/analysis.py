@@ -12,6 +12,7 @@ from scipy.optimize import brentq
 from scipy.integrate import trapezoid
 import nemo.tools
 import nemo.parser
+import nemo.soc
 import nemo.eom
 from nemo import storage, vibronic
 from nemo.fc_input import HA
@@ -387,6 +388,23 @@ def _build_gather_dataframe(initial, files, total_states, calculation_type, eps_
                 columns[key] = values[:, i, k]
                 formats[key] = "{:.8e}"
     data = pd.concat([data, pd.DataFrame(columns, index=data.index)], axis=1)
+    if calculation_type == "tddft":
+        packed = []
+        for file, es, et in zip(files, singlets, triplets):
+            try:
+                packed.append(nemo.soc.pack_medium(file, es, et))
+            except (ValueError, FileNotFoundError):
+                if initial.lower().startswith("t"):
+                    raise
+                # Singlet-only jobs may omit signed SOC or STS tables.
+                packed.append(None)
+        if packed and all(packed):
+            data["mix_v1"] = packed
+            formats["mix_v1"] = "{:s}"
+            # Preserve small detunings after CSV round trips.
+            for key in formats:
+                if key.startswith(("chi_", "gamma_", "dmu_", "e_")):
+                    formats[key] = "{:.16g}"
     return data, formats
 
 
@@ -753,6 +771,17 @@ def rates(initial, dielec, data=None, ensemble_average=False, detailed=False, *,
     strength = oscs / ei[rows, source]
     oscs = oscs * delta_emi / ei[rows, source]
 
+    spin_free_gap, spin_free_lambda = delta_emi, lambda_be
+    if "mix_v1" in data and not legacy_reorganization:
+        optical = np.array([
+            nemo.soc.optical_states(row, alphast2, alphaopt2, f"{spin}{i+1}")[
+                int(spin == "t")][i + int(spin == "s")]
+            for (_, row), i in zip(data.iterrows(), source)
+        ])
+        delta_emi, oscs, mixed_chi, _ = optical.T
+        strength = oscs / delta_emi
+        lambda_be = lambda_solvent(mixed_chi, alphaopt2, alphast2)
+
     radiative_width = constante * delta_emi**2 * oscs
     radiative_rate = radiative_width / HBAR_EV
     l_total = total_reorganization_energy(lambda_be, kbt, delta_emi, radiative_width)
@@ -762,6 +791,15 @@ def rates(initial, dielec, data=None, ensemble_average=False, detailed=False, *,
         x_axis, delta_emi[:, np.newaxis], l_total[:, np.newaxis]
     )
     if ground is not None:
+        if "ht_field" in ground and not np.allclose(
+                ground["ht_field"], [alphast2, alphaopt2], atol=1e-12, rtol=0):
+            raise ValueError("Rebuild HT with ht_dielec set to this solvent")
+        if "mix_v1" in data and not legacy_reorganization:
+            if "ht_mu" in ground and spin == "t" and "ht_field" not in ground and alphast2:
+                warnings.warn("T1 HT moments use vacuum SOC. Rebuild with ht_dielec=(epsilon, n).")
+            # Apply only the vertical SOC shift, preserving the FC 0-0 reference.
+            ground = dict(ground, e00=ground["e00"]-float(delta_emi[0]-spin_free_gap[0])
+                          +float(lambda_be[0]-spin_free_lambda[0]), chi=float(mixed_chi[0]))
         x_axis, density, gap, sigma_fc = vibronic.optical_band(
             ground, alphast2, alphaopt2, kbt, emission=True)
         if "ht_mu" in ground:
@@ -823,9 +861,9 @@ def rates(initial, dielec, data=None, ensemble_average=False, detailed=False, *,
         # ISC uses signed E_f(neq)-E_i(eq), opposite the emitted photon energy.
         socs_s0 = fetch(data, [r"^soc_t\d+_s0$"])[rows, source]
         socs_complete = np.column_stack((socs_s0, socs_complete))
-        ground_gap = delta_emi if legacy_reorganization else -delta_emi
+        ground_gap = spin_free_gap if legacy_reorganization else -spin_free_gap
         delta = np.column_stack((ground_gap, delta))
-        lambda_b = np.column_stack((lambda_be, lambda_b))
+        lambda_b = np.column_stack((spin_free_lambda, lambda_b))
         final = ["S0"] + final
 
     sigma = total_reorganization_energy(lambda_b, kbt, delta, socs_complete**2, fallback=kbt)
@@ -1055,11 +1093,24 @@ def absorption(initial, dielec, data=None, save=False, detailed=False, nstates=-
     # Keep vacuum transition dipoles fixed at the corrected transition energies.
     vacuum_gap = engs if initial == "s0" else engs - base
     oscs = oscs * deltae_lambda / vacuum_gap
+    if initial == "s0" and "mix_v1" in data and not legacy_reorganization:
+        original_abs = deltae_lambda
+        mixed = np.stack([nemo.soc.optical_states(row, alphast2, alphaopt2)[0][1:]
+                          for _, row in data.iterrows()])
+        deltae_lambda, oscs, chis, _ = np.moveaxis(mixed, 2, 0)
+        lambda_b = lambda_solvent(chis, alphaopt2, alphast2)
 
     fc_pair = data.attrs.get("fc", {}).get("S1") if initial == "s0" else None
     if fc_pair is not None:
+        if "ht_field" in fc_pair and not np.allclose(
+                fc_pair["ht_field"], [alphast2, alphaopt2], atol=1e-12, rtol=0):
+            raise ValueError("Rebuild HT with ht_dielec set to this solvent")
+        if "mix_v1" in data and not legacy_reorganization:
+            shift = float(deltae_lambda[0, 0]-original_abs[0, 0])
+            shift -= (chis[0, 0]-fc_pair["chi"])*(alphast2-alphaopt2)
+            fc_pair = dict(fc_pair, e00=fc_pair["e00"]+shift, chi=chis[0, 0])
         fc_column = int(np.flatnonzero(np.argsort(deltae_lambda[0]) == 0)[0])
-        strength = data["osc_s1"].iloc[0]/data["e_s1"].iloc[0]
+        strength = oscs[0, 0]/deltae_lambda[0, 0]
     # Sorting states by energy
     deltae_lambda, oscs, lambda_b, chis = sorting_parameters(
         deltae_lambda, oscs, lambda_b, chis

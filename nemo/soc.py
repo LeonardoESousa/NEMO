@@ -251,3 +251,71 @@ def phosph_osc(file, n_state, singlets, triplets):
     amplitudes = np.einsum("i,ija,jk->ka", u[:, 0].conj(), mu, u[:, ns:], optimize=True)
     norm = (abs(amplitudes)**2).reshape(nt, 3, 3).sum(axis=(1, 2))
     return (2/(3*HA)*np.asarray(triplets)*norm)[None, :n_state]
+
+
+def pack_medium(file, es, et):
+    """Keep the signed electronic data needed for later solvent changes."""
+    import base64
+    import zlib
+    text = (Path("Geometries") / file).read_text().split("Have a nice day", 1)[0]
+    if not parser._soc_convention(text):
+        return None
+    d = parser.parse_block(text)
+    ns, nt = len(es)+1, len(et)
+    a, b = mixing_energies(text, d, es, et)
+    arrays = [a, b, _dipoles(text, d, "Singlet")[:ns, :ns],
+              _dipoles(text, d, "Triplet")[:nt, :nt],
+              _soc(text, len(d["singlets"])+1, len(d["triplets"]))[:ns, :nt],
+              triplet_soc(text, len(d["triplets"]))[:3*nt, :3*nt]]
+    raw = np.concatenate([x.ravel() for x in arrays]).astype("<c16")
+    return base64.b64encode(zlib.compress(raw.tobytes())).decode("ascii")
+
+
+def medium(row, static, optical, source="s0"):
+    """Vertical gaps in one slow solvent field frozen around the spin-free source."""
+    import base64
+    import zlib
+    if not 0 <= optical <= static+1e-14 or static > 1:
+        raise ValueError("Require 0 <= alpha_opt <= alpha_static <= 1")
+    ns = 1+sum(bool(re.fullmatch(r'e_s\d+', k)) for k in row.index)
+    nt = sum(bool(re.fullmatch(r'e_t\d+', k)) for k in row.index)
+    shapes = [(ns-1,), (nt,), (ns, ns, 3), (nt, nt, 3), (ns, nt, 3), (3*nt, 3*nt)]
+    ends = np.cumsum([np.prod(shape) for shape in shapes])
+    raw = zlib.decompressobj().decompress(base64.b64decode(row.mix_v1), int(16*ends[-1]+1))
+    es, et, s, t, st, tt = [v.reshape(shape) for v, shape in
+                            zip(np.split(np.frombuffer(raw, "<c16"), ends[:-1]), shapes)]
+    labels = [f"s{i}" for i in range(ns)]+[f"t{i+1}" for i in range(nt)]
+    chi = np.array([0.]+[row["chi_"+k] for k in labels[1:]])
+    gamma = np.array([row["gamma_"+k] for k in labels])
+    mu = np.array([[row[f"dmu_{k}_{axis}"] for axis in "xyz"] for k in labels[1:]])
+    norm = np.linalg.norm(mu, axis=1)
+    valid = np.isfinite(norm) & (norm > 0)
+    if np.any(~valid & (chi[1:] > 0)):
+        raise ValueError("Solvent SOC requires permanent dipole changes for all polar roots")
+    q = np.zeros((ns+nt, 3))
+    q[1:][valid] = mu[valid]*(np.sqrt(chi[1:][valid])/norm[valid])[:, None]
+    # Subtract the S0 energy in the same field. Common field self-energy cancels.
+    shift = static*(gamma[0]-gamma)-optical*chi-2*(static-optical)*(q@q[labels.index(source)])
+    gaps = np.r_[0., es.real, et.real]+shift
+    return gaps[1:ns], gaps[ns:], s.real, t.real, st, tt, q, gamma
+
+
+def optical_states(row, static, optical, source="s0"):
+    """One row per parent. Sum triplet strengths and average solvent response."""
+    es, et, s, t, st, tt, q, gamma = medium(row, static, optical, source)
+    levels, u = solve(es, et, st, tt)
+    ns = len(s)
+    moments = np.einsum("i,ija,jk->ka", u[:, 0].conj(), dipole_matrix(s, t), u)
+    gaps = levels-levels[0]
+    f = 2/(3*HA)*gaps*np.sum(abs(moments)**2, axis=1)
+    weights = abs(u.T)**2
+    w = np.column_stack((weights[:, :ns], weights[:, ns:].reshape(len(u), -1, 3).sum(2)))
+    # In a diagonal reaction-field model the field is linear in density,
+    # whereas its relaxation energy is quadratic in the field.
+    dq = (w-w[0])@q
+    chi = np.sum(dq**2, axis=1)
+    out = np.column_stack((gaps, f, chi, w@gamma))
+    trip = out[ns:].reshape(-1, 3, 4)
+    avg = trip.mean(1)
+    avg[:, 1] *= 3
+    return out[:ns], avg
