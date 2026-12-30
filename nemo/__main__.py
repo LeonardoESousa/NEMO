@@ -12,7 +12,7 @@ from nemo import __version__ as nemo_version
 from nemo.analysis import rates, export_results, gather_data, absorption
 # pylint: disable=unbalanced-tuple-unpacking
 
-def interface(correction=None, legacy_reorganization=False, *, diagonalize_soc=False):
+def interface(correction=None, legacy_reorganization=False):
     """
     This function displays a menu of options for the user to choose from
     and prompts the user for input.
@@ -130,7 +130,6 @@ def interface(correction=None, legacy_reorganization=False, *, diagonalize_soc=F
         states = state.split(",")
         for state in states:
             res, emi = rates(state.strip(), [epsilon, refractive_index], correction=correction,
-                             diagonalize_soc=diagonalize_soc,
                              legacy_reorganization=legacy_reorganization)
             export_results(res, emi, [epsilon, refractive_index])
     elif operation == "7":
@@ -140,7 +139,7 @@ def interface(correction=None, legacy_reorganization=False, *, diagonalize_soc=F
         )
         states = state.split(",")
         for state in states:
-            gather_data(state.strip(), save=True, correction=correction, diagonalize_soc=diagonalize_soc)
+            gather_data(state.strip(), save=True, correction=correction)
     elif operation == "8":
         input_file = nemo.tools.fetch_file("input", ['.com', '.in'])
         with open(input_file, 'r', encoding='utf-8') as f:
@@ -154,7 +153,7 @@ def interface(correction=None, legacy_reorganization=False, *, diagonalize_soc=F
     elif operation == "10":
         from nemo.fc import menu
         try:
-            menu(correction, diagonalize_soc=diagonalize_soc)
+            menu(correction)
         except (ValueError, OSError, KeyError) as exc:
             nemo.parser.fatal_error(f"FC calculation failed: {exc}")
     elif operation == "9":
@@ -175,8 +174,6 @@ def main():
     parser.add_argument('-c', '--check', type=str, help="Run susceptibility check on the specified file.")
 
     parser.add_argument('-g', '--geom', type=str, help="Gets geometry from a log file.")
-    parser.add_argument("--diagonalize-soc", action="store_true",
-                        help="Diagonalize signed Q-Chem TDA SOCs for phosphorescence when gathering logs.")
     parser.add_argument("--legacy-reorganization", action="store_true",
                         help="Options 5/6: explicitly reproduce the final-state-only solvent model.")
     parser.add_argument(
@@ -198,7 +195,6 @@ def main():
     )
     # Parse arguments
     args = parser.parse_intermixed_args()
-    soc_options = {"diagonalize_soc": True} if args.diagonalize_soc else {}
     
     # If `-c` is provided, call the susceptibility_check function
     if args.check:
@@ -218,7 +214,7 @@ def main():
         states = state_arg.split(",")
         for state in states:
             gather_data(state.strip(), save=True, filename=log_file,
-                        correction=args.correction or "both", **soc_options)
+                        correction=args.correction or "both")
         sys.exit(0)
 
     elif args.geom:
@@ -233,9 +229,9 @@ def main():
             sys.exit(0)
 
         except FileNotFoundError:
-            interface(args.correction, args.legacy_reorganization, **soc_options)
+            interface(args.correction, args.legacy_reorganization)
     else:
-        interface(args.correction, args.legacy_reorganization, **soc_options)
+        interface(args.correction, args.legacy_reorganization)
 
 if __name__ == "__main__":
     sys.exit(main())

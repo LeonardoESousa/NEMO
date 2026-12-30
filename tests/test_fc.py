@@ -104,7 +104,7 @@ Have a nice day
     refs = {s: -1.2 + e/fc_input.HA for s, e in wells.items()} if model == "zp" else None
     monkeypatch.setattr(analysis, "gather_data", electronic)
     if ht:
-        def operators(text, minimum, state, targets):
+        def operators(text, minimum, state, targets, *, retained=None):
             return dict(mu=(np.array([.5]), np.array([[.1]])),
                         isc=(np.array([.0002j]), np.array([[.0004j]])),
                         ground=(np.array([.0001]), np.array([[-.0001]])))

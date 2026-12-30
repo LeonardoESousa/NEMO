@@ -76,32 +76,18 @@ def test_refuse_ambiguous_signs():
         ht._phases(mu*0, mu*0)
 
 
-def test_phosphorescence_product_rule():
-    """Differentiate the actual perturbative sum under two root rotations."""
+def test_triplet_block_gradient():
     from scipy.linalg import expm
     rng = np.random.default_rng(92)
-    def matrix(n):
-        a = rng.normal(size=(n, n, 3))
-        b = rng.normal(size=(n, n))
-        return a+a.transpose(1, 0, 2), b-b.T
-    s, ds = matrix(4)
-    t, dt = matrix(2)
-    h = rng.normal(size=(4, 2, 3)) + 1j*rng.normal(size=(4, 2, 3))
-    es, et = np.array([2.4, 3., 4.]), np.array([2., 2.8])
-    def rotate(x, v, left, right):
-        return np.einsum("mi,mja,jn->ina", expm(x*left), v, expm(x*right))
-    def moment(x):
-        a = rotate(x, s, ds, ds)[0]
-        b = rotate(x, t, dt, dt)[:, 0]
-        c = rotate(x, h, ds, dt)
-        return (a.T@(c[:, 0]/(et[0]-np.r_[0., es])[:, None])
-                - b.T@(c[0]/et[:, None])).ravel()
-    ds, dt = ds[..., None], dt[..., None]
-    value, grad = ht._phosph(es, et, s, t, h, ht._gradient(s, ds, ds),
-                             ht._gradient(t, dt, dt), ht._gradient(h, ds, dt))
-    ds, dt = ds[..., 0], dt[..., 0]
-    np.testing.assert_allclose(value, moment(0))
-    np.testing.assert_allclose(grad[:, 0], (moment(1e-6)-moment(-1e-6))/2e-6, atol=1e-8)
+    a = rng.normal(size=(9, 9))+1j*rng.normal(size=(9, 9))
+    tt = a+a.conj().T
+    b = rng.normal(size=(3, 3))
+    du = b-b.T
+    def displaced(x):
+        r = np.kron(expm(x*du), np.eye(3))
+        return r.T @ tt @ r
+    grad = ht._triplet_gradient(tt, du[..., None])
+    np.testing.assert_allclose(grad[..., 0], (displaced(1e-6)-displaced(-1e-6))/2e-6, atol=1e-8)
 
 
 def test_mixed_phosph_derivative_near_crossing():
@@ -117,11 +103,14 @@ def test_mixed_phosph_derivative_near_crossing():
     ds, dt = symmetric(3), symmetric(2)
     h, dh = [1e-3*(rng.normal(size=(3, 2, 3))+1j*rng.normal(size=(3, 2, 3)))
              for _ in range(2)]
-    val, grad = ht._mixed_phosph(es, et, s, t, h, ds[..., None], dt[..., None], dh[..., None])
-    _, ref = soc.solve(es, et, h)
+    a = .001*(rng.normal(size=(6, 6))+1j*rng.normal(size=(6, 6)))
+    tt = a+a.conj().T
+    dtt = .25*tt
+    val, grad = ht._mixed_phosph(es, et, s, t, h, ds[..., None], dt[..., None], dh[..., None], tt, dtt[..., None])
+    _, ref = soc.solve(es, et, h, tt)
 
     def displaced(x):
-        _, u = soc.solve(es, et, h+x*dh)
+        _, u = soc.solve(es, et, h+x*dh, tt+x*dtt)
         for block in (slice(0, 1), slice(3, 6)):
             left, _, right = np.linalg.svd(u[:, block].conj().T @ ref[:, block])
             u[:, block] = u[:, block] @ left @ right
@@ -139,6 +128,7 @@ def test_mixed_phosph_exact_resonance():
     t = np.zeros((1, 1, 3))
     h = np.zeros((2, 1, 3), complex)
     h[1, 0, 0] = .001j
-    val, grad = ht._mixed_phosph([2.], [2.], s, t, h, s[..., None], t[..., None], h[..., None])
+    val, grad = ht._mixed_phosph([2.], [2.], s, t, h, s[..., None], t[..., None], h[..., None],
+                                 np.zeros((3, 3)), np.zeros((3, 3, 1)))
     assert np.vdot(val, val).real == pytest.approx(.5)
     np.testing.assert_allclose(grad[:, 0], val, atol=1e-12)

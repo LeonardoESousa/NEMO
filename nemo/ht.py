@@ -4,7 +4,7 @@ import warnings
 import numpy as np
 from . import parser
 from .fc_input import HA, sp_rotation
-from .soc import CM, _dipoles, _soc, dipole_matrix, mixing_energies, solve
+from .soc import CM, _dipoles, _soc, dipole_matrix, mixing_energies, solve, triplet_soc
 from .vibronic import BOHR, SCALE
 
 
@@ -82,30 +82,22 @@ def _gradient(v, left, right):
             + np.einsum("ima,mjk->ijak", v, right))
 
 
-def _phosph(es, et, s, t, h, ds, dt, dh):
-    """Spin-summed dipole components before squaring, fixed denominators."""
-    gap = et[0]-np.r_[0., es]
-    if np.min(abs(gap)) < .001 or np.min(et) < .001:
-        raise ValueError("Near-degenerate phosphorescence denominators")
-    value = np.zeros((3, 3), complex)
-    grad = np.zeros((3, 3, ds.shape[-1]), complex)
-    for mu, gmu, soc, gsoc, denom in (
-            (s[0], ds[0], h[:, 0], dh[:, 0], gap),
-            (t[:, 0], dt[:, 0], h[0], dh[0], -et)):
-        value += mu.T @ (soc/denom[:, None])
-        grad += np.einsum("iak,ib->abk", gmu, soc/denom[:, None])
-        grad += np.einsum("ia,ibk->abk", mu/denom[:, None], gsoc)
-    return value.ravel(), grad.reshape(9, -1)
+def _triplet_gradient(tt, du):
+    """Rotate both root indices, preserving the 3x3 spin blocks."""
+    n = len(du)
+    blocks = tt.reshape(n, 3, n, 3).transpose(0, 2, 1, 3).reshape(n, n, 9)
+    grad = _gradient(blocks, du, du).reshape(n, n, 3, 3, -1)
+    return grad.transpose(0, 2, 1, 3, 4).reshape(3*n, 3*n, -1)
 
 
-def _mixed_phosph(es, et, s, t, h, ds, dt, dh):
+def _mixed_phosph(es, et, s, t, h, ds, dt, dh, tt, dtt):
     """T1 dipole and parallel-transport derivative at fixed spin-free energies.
 
     Differentiate the ground state and the three-dimensional T1 subspace,
     never individual rotations inside that manifold. The NAC approximation
     to the electronic operators is the same as for perturbative HT.
     """
-    levels, u = solve(es, et, h)
+    levels, u = solve(es, et, h, tt)
     ns, n = len(s), len(u)
     target = np.arange(ns, ns+3)
     basis = np.r_[0, target]
@@ -118,7 +110,8 @@ def _mixed_phosph(es, et, s, t, h, ds, dt, dh):
 
     block = dh.reshape(ns, n-ns, -1)
     response = (rotate(u[:ns], block, u[ns:, basis])
-                + rotate(u[ns:], block.conj().swapaxes(0, 1), u[:ns, basis]))
+                + rotate(u[ns:], block.conj().swapaxes(0, 1), u[:ns, basis])
+                + rotate(u[ns:], dtt, u[ns:, basis]))
     gaps = levels[basis][None, :] - levels[:, None]
     external = np.ones_like(gaps, dtype=bool)
     external[0, 0] = False
@@ -141,7 +134,7 @@ def _mixed_phosph(es, et, s, t, h, ds, dt, dh):
     return mixed[0, target].T.ravel(), grad.reshape(9, -1)
 
 
-def read(text, minimum, state, targets, *, diagonalize_soc=False, retained=None):
+def read(text, minimum, state, targets, *, retained=None):
     """Return local operators in atomic dipole units or eV per sqrt(amu) Å."""
     blocks = text.split("Have a nice day")[:-1]
     triplet = state == "T1"
@@ -167,18 +160,16 @@ def read(text, minimum, state, targets, *, diagonalize_soc=False, retained=None)
     ops = {"isc": (h[1, 0], dh[1, 0]), "ground": (h[0, 0], dh[0, 0])}
     if "S0" in targets:
         dt = _gradient(t, du, du)
-        if diagonalize_soc:
-            if parser._soc_convention(first) is None:
-                raise ValueError("SOC diagonalization requires a validated TDA SOC convention")
-            # Match the Condon state space after vacuum/PCM truncation. The
-            # electronic gradients above still use all available NAC roots.
-            n, m = retained if retained is not None else (len(es), len(et))
-            es, et = mixing_energies(first, data, es[:n], et[:m])
-            ns = n+1
-            ops["mu"] = _mixed_phosph(es, et, s[:ns, :ns], t[:m, :m], h[:ns, :m],
-                                      ds[:ns, :ns], dt[:m, :m], dh[:ns, :m])
-        else:
-            ops["mu"] = _phosph(es, et, s, t, h, ds, dt, dh)
+        tt = triplet_soc(first, len(t))
+        dtt = _triplet_gradient(tt, du)
+        # Match the Condon state space after vacuum/PCM truncation. The
+        # electronic gradients above still use all available NAC roots.
+        n, m = retained if retained is not None else (len(es), len(et))
+        es, et = mixing_energies(first, data, es[:n], et[:m])
+        ns = n+1
+        ops["mu"] = _mixed_phosph(es, et, s[:ns, :ns], t[:m, :m], h[:ns, :m],
+                                  ds[:ns, :ns], dt[:m, :m], dh[:ns, :m],
+                                  tt[:3*m, :3*m], dtt[:3*m, :3*m])
     return ops
 
 

@@ -65,33 +65,20 @@ def test_weighted_bandwidth_adds_common_variance_and_ignores_dark_outlier():
 
 @pytest.mark.parametrize("coupling", [0j, 0.01j])
 def test_nonresonant_phosphorescence_borrows_singlet_intensity(tmp_path, monkeypatch, coupling):
-    # twocalc_rot uses perturbative phosphorescence; test its weak-SOC limit,
-    # not the exact-resonance formula of a diagonalization-based implementation.
-    # The parser now determines the SOC convention from the vacuum log header.
-    # Supply a minimal Q-Chem 6.3 TDA log; the numerical matrices below are mocked.
+    from nemo import soc
     monkeypatch.chdir(tmp_path)
     (tmp_path / "Geometries").mkdir()
-    (tmp_path / "Geometries" / "mock.log").write_text(
-        "Q-Chem 6.3.0 for Intel\n"
-        "calc_soc true\n"
-        "TDDFT/TDA Excitation Energies\n"
-        "Have a nice day\n",
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(parser, "_state_numbers",
-                        lambda file, spin: ["1"] if spin == "Singlet" else ["2"])
-    def dipoles(file, ids, table, root):
-        if table == "Transition Moments Between Ground and Singlet Excited States":
-            return np.array([[1., 0., 0.]])
-        if table == "Transition Moments Between Triplet Excited States":
-            return np.empty((0, 3))
-        return np.zeros((1, 3))
-    monkeypatch.setattr(parser, "pega_dipolos", dipoles)
-    monkeypatch.setattr(parser, "soc_s0", lambda *args: np.zeros((1, 1), dtype=complex))
-    monkeypatch.setattr(parser, "soc_t1",
-                        lambda file, m, i: np.array([[coupling if m == "1" else 0j]]))
-    es, et = 3.0, 2.0
-    oscillator = parser.phosph_osc("mock.log", 1, np.array([es]), np.array([et]))
-    prefactor = 2 * parser.MASS_E * (8.4783533e-30)**2 / (3 * parser.E_CHARGE * parser.HBAR_J**2)
-    expected = prefactor * et * abs(coupling / (et - es))**2
-    np.testing.assert_allclose(oscillator, [[expected]], rtol=1e-12, atol=0)
+    (tmp_path / "Geometries/mock.log").write_text(
+        "Q-Chem 6.3.0 for Intel\ncalc_soc true\nTDDFT/TDA Excitation Energies\n")
+    es, et = 3., 2.
+    s = np.zeros((2, 2, 3))
+    s[0, 1, 0] = s[1, 0, 0] = 1.
+    h = np.zeros((2, 1, 3), complex)
+    h[1, 0, 0] = coupling
+    monkeypatch.setattr(parser, "parse_block", lambda _: {"singlets": [es], "triplets": [et]})
+    monkeypatch.setattr(soc, "_dipoles", lambda _, d, spin: s if spin == "Singlet"
+                        else np.zeros((1, 1, 3)))
+    monkeypatch.setattr(soc, "_soc", lambda *args: h)
+    oscillator = parser.phosph_osc("mock.log", 1, [es], [et])
+    fraction = .5*(1-(es-et)/np.hypot(es-et, 2*abs(coupling)))
+    np.testing.assert_allclose(oscillator, [[2*et*fraction/(3*soc.HA)]], rtol=1e-11, atol=0)
