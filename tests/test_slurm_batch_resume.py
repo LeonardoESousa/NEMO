@@ -234,3 +234,96 @@ def test_untagged_batch_still_uses_legacy_runner(ensemble, monkeypatch):
     assert invoked == [("batch.sh", 8, 1)]
     assert Path.cwd() == geometry
     assert fake.submissions == []
+
+
+def test_live_limit_increase_replenishes_without_restart(ensemble, monkeypatch):
+    geometry, fake = ensemble
+    ticks = []
+
+    def step(_):
+        ticks.append(1)
+        if len(ticks) == 1:
+            assert len(fake.submissions) == 1
+            Path("limit.lx").write_text("3\n")
+        else:
+            assert len(fake.submissions) == 3
+            for i in range(1, 4):
+                normal(geometry, i)
+                fake.finish(str(999 + i))
+
+    monkeypatch.setattr(slurm_batch.time, "sleep", step)
+    restart(limit=1)
+    assert all(r["outcome"] == "done" for r in read_receipts(geometry))
+
+
+def test_live_limit_decrease_waits_without_cancelling(ensemble, monkeypatch):
+    geometry, fake = ensemble
+    ticks = []
+
+    def step(_):
+        ticks.append(1)
+        if len(ticks) == 1:
+            assert list(fake.queue) == ["1000", "1001"]
+            Path("limit.lx").write_text("1")
+            normal(geometry, 1)
+            fake.finish("1000")
+        elif len(ticks) == 2:
+            assert list(fake.queue) == ["1001"]
+            assert len(fake.submissions) == 2
+            normal(geometry, 2)
+            fake.finish("1001")
+        else:
+            assert list(fake.queue) == ["1002"]
+            normal(geometry, 3)
+            fake.finish("1002")
+
+    monkeypatch.setattr(slurm_batch.time, "sleep", step)
+    restart(limit=2)
+    assert all(r["outcome"] == "done" for r in read_receipts(geometry))
+
+
+@pytest.mark.parametrize("invalid", ["", "0", "-1", "2.5", "oops", "1 2"])
+def test_invalid_live_limit_pauses_then_recovers(ensemble, monkeypatch, invalid):
+    geometry, fake = ensemble
+    ticks = []
+
+    def step(_):
+        ticks.append(1)
+        if len(ticks) == 1:
+            assert len(fake.submissions) == 1
+            Path("limit.lx").write_text(invalid)
+            normal(geometry, 1)
+            fake.finish("1000")
+        elif len(ticks) == 2:
+            assert len(fake.submissions) == 1
+            assert not fake.queue
+            assert read_receipts(geometry)[0]["outcome"] == "done"
+            Path("limit.lx").write_text("2")
+        else:
+            assert len(fake.submissions) == 3
+            for i in (2, 3):
+                normal(geometry, i)
+                fake.finish(str(999 + i))
+
+    monkeypatch.setattr(slurm_batch.time, "sleep", step)
+    restart(limit=1)
+    assert all(r["outcome"] == "done" for r in read_receipts(geometry))
+
+
+def test_live_limit_rechecked_between_submissions(ensemble, monkeypatch):
+    geometry, fake = ensemble
+
+    def change_cap_after_first_submission(args, directory):
+        result = fake.call(args, directory)
+        if args[:2] == ["bash", "batch.sh"] and len(fake.submissions) == 1:
+            Path("limit.lx").write_text("1")
+        return result
+
+    def step(_):
+        assert len(fake.submissions) == 1
+        Path("limit.lx").unlink()
+
+    monkeypatch.setattr(slurm_batch, "run_command", change_cap_after_first_submission)
+    monkeypatch.setattr(slurm_batch.time, "sleep", step)
+    restart(limit=3)
+    assert list(fake.queue) == ["1000"]

@@ -285,6 +285,21 @@ def check_status(directory, records):
     return sum(r["outcome"] is None for r in records.values()), unknown
 
 
+def read_limit(path):
+    """Read the current positive batch cap; invalid edits pause submissions."""
+    try:
+        value = path.read_text(encoding="utf-8").strip()
+        if not re.fullmatch(r"[0-9]+", value) or int(value) < 1:
+            raise ValueError("expected a positive integer")
+        return int(value)
+    except FileNotFoundError:
+        # Removing the sentinel is option 4: never cancel accepted jobs.
+        return None
+    except (OSError, ValueError):
+        print("Invalid or unreadable limit.lx; pausing new submissions until corrected.", flush=True)
+        return None
+
+
 def run(root, batch_file, threads, group_size, limit, poll=30):
     """Reattach by recorded receipt; only submit unregistered geometries."""
     root = Path(root).resolve()
@@ -322,8 +337,12 @@ def run(root, batch_file, threads, group_size, limit, poll=30):
                 failed = sum(record["outcome"] == "failed" for record in records.values())
                 print(f"Slurm ensemble ended with {failed} failed batch(es).", flush=True)
                 return
-            # Recheck the stop sentinel immediately before each new submission.
-            while waiting and running < limit and not unknown and limit_path.is_file():
+            # Re-read the live cap (and stop sentinel) before every submission.
+            # A lower cap drains naturally; accepted jobs are never cancelled.
+            while waiting and not unknown:
+                live_limit = read_limit(limit_path)
+                if live_limit is None or running >= live_limit:
+                    break
                 names, waiting = waiting[:group_size], waiting[group_size:]
                 submit(directory, journal, campaign, names)
                 running += 1
