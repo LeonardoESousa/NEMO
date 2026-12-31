@@ -233,18 +233,30 @@ unresolved roots cause errors. SCF guesses alone cannot align phases.
 | Channel | Expansion |
 | --- | --- |
 | S0 absorption and S1 fluorescence | Local transition dipole at each initial minimum |
-| T1 phosphorescence | Perturbative dipole at T1, differentiating both dipoles and SOCs at fixed denominators |
+| T1 phosphorescence | SOC-mixed transition dipole at T1 with a fixed-basis Hamiltonian response |
 | S1 ↔ T1 | Common T1 SOC operator transformed to S1 with the fitted rotation and displacement |
 | T1 to S0 nonradiative | Ground–triplet SOC at T1 |
 | S1 to S0 IC | Existing momentum correlation, independently selectable |
 | Higher roots without frequency pairs | Existing electronic treatment |
 
-The approximation uses real spin-free TDA states. For an electronic matrix
-V and antisymmetric derivative couplings D, the retained state-mixing
-derivative is `-D_left V + V D_right`. It omits outside-space response,
-explicit SOC operator derivatives and derivatives of the phosphorescence
-energy denominators. Check convergence with the number of roots. Close
-resonances may invalidate perturbation theory. The parser assumes the ETF
+The optical HT response uses real spin-free TDA roots. For each same-spin
+pair in the retained space, form the off-diagonal Hamiltonian derivative
+`H′_ij = (E_j - E_i) D_ij` with the vacuum gap and ETF derivative coupling.
+Rotate this derivative into the SOC eigenbasis. The response denominators
+use the mixed energies in the chosen field. Specify `ht_dielec=(epsilon, n)`
+for solvent-specific operators. The legacy singlet-only vacuum path still
+uses the equivalent spin-free dipole response.
+
+Only rotations to calculated roots outside the diagonalized space enter
+the explicit optical operator derivatives. Counting internal rotations
+there too would duplicate their effect. Nonradiative SOC derivatives keep
+the full spin-free rotation. The model omits diagonal energy gradients,
+solvent-potential derivatives and intrinsic SOC operator derivatives.
+A resolved close pair of higher roots can be retained together. A gap
+of 1 meV or less at the first excited root or across the retained-space
+boundary requires separate treatment. Check convergence in root count.
+
+The parser assumes the ETF
 vector printed for i,j is ⟨i|∂j⟩ in inverse bohr. Verify the sign and
 magnitude against phase-aligned directional finite differences before
 using interference terms quantitatively. A common T1 expansion avoids

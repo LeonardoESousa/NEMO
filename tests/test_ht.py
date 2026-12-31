@@ -132,3 +132,55 @@ def test_mixed_phosph_exact_resonance():
                                  np.zeros((3, 3)), np.zeros((3, 3, 1)))
     assert np.vdot(val, val).real == pytest.approx(.5)
     np.testing.assert_allclose(grad[:, 0], val, atol=1e-12)
+
+
+def test_spectator_gradient_and_truncation():
+    d = np.zeros((4, 4, 1))
+    d[1, 2] = 1000
+    d[2, 3] = 2
+    d -= d.transpose(1, 0, 2).copy()
+    h, ext = ht._fixed_basis([2., 3., 3.0006, 4.], d, 3)
+    assert h[1, 2, 0] == pytest.approx(.6)
+    np.testing.assert_array_equal(h, h.swapaxes(0, 1))
+    assert not ext[:3, :3].any()
+    assert ext[2, 3, 0] == 2
+    with pytest.raises(ValueError, match="Unresolved"):
+        ht._fixed_basis([2., 3., 3.], d, 3)
+
+
+@pytest.mark.parametrize("singlet", [True, False])
+def test_medium_ht_fixed_basis_finite_difference(singlet):
+    """Fixed vacuum dH, reversed solvent ordering of the close pair."""
+    from nemo import soc
+    rng = np.random.default_rng(42)
+    def symmetric(n):
+        v = rng.normal(size=(n, n, 3))
+        return v+v.swapaxes(0, 1)
+    s, t = symmetric(3), symmetric(3)
+    es, et = [2.4, 3.1], [2., 3.32, 3.28]
+    h = .003j*rng.normal(size=(3, 3, 3))
+    tt = np.zeros((9, 9))
+    d = np.zeros((3, 3, 1))
+    d[1, 2] = 1000.
+    d[2, 1] = -1000.
+    ht1, _ = ht._fixed_basis([2., 3.32, 3.3206], d, 3)
+    hs, _ = ht._fixed_basis([0., 2.4, 3.1], d*.001, 3)
+    zeros = [np.zeros_like(v)[..., None] for v in (s, t, h)]
+    _, g = ht._mixed_phosph(es, et, s, t, h, *zeros, tt, tt[..., None],
+                            singlet=singlet, fixed=(hs, ht1))
+    levels, u = soc.solve(es, et, h, tt)
+    H = (u*levels) @ u.conj().T
+    V = np.zeros_like(H)
+    V[:3, :3] = hs[..., 0]
+    V[3:, 3:] = np.kron(ht1[..., 0], np.eye(3))
+    target = slice(1, 2) if singlet else slice(3, 6)
+    def moment(x):
+        _, w = np.linalg.eigh(H+x*V)
+        def aligned(ref):
+            sel = w[:, np.argsort(np.linalg.norm(ref.conj().T@w, axis=0))[-ref.shape[1]:]]
+            l, _, r = np.linalg.svd(sel.conj().T@ref)
+            return sel@l@r
+        return np.einsum("i,ija,jk->ak", aligned(u[:, :1])[:, 0].conj(),
+                         soc.dipole_matrix(s, t), aligned(u[:, target])).ravel()
+    step = 1e-5
+    np.testing.assert_allclose(g[:, 0], (moment(step)-moment(-step))/(2*step), atol=1e-8)
